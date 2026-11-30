@@ -675,6 +675,9 @@ export function mount(el, ctx) {
     h("p", { class: "v-note" }, [
       sk.scope === "states" ? `${sk.locations} states with a final peak` : "Every round",
       sk.pending_locations ? `${sk.pending_locations} still provisional` : null,
+      sk.common && sk.common_excluded?.length
+        ? `Largest shared subset · excluded ${sk.common_excluded.map((id) => manifest.label(id, shown)).join(", ")}`
+        : null,
     ].filter(Boolean).join(" · ")));
   }
 

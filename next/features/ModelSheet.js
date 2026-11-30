@@ -12,7 +12,7 @@ import { openPopover, activeLayer, tooltip } from "../ui/floating.js";
 import { icon, slideText, toast } from "../ui/controls.js";
 import { seriesColor } from "../chart/layout.js";
 import { isCharted, slotOf, chart as chartModel, unchart, select, deselect, setBaseline } from "./selection.js";
-import { fmtDay } from "../lib/format.js";
+import { fmtDay, horizonUnit } from "../lib/format.js";
 import { parseIso } from "../lib/scale.js";
 
 let open = null; // { layer, show(id), ctx } while the sheet is open
@@ -111,7 +111,7 @@ function build(body, ctx) {
     const resolveRow = async () => {
       if (!ctx.scores?.rowFor) await Promise.resolve();
       if (ctx.scores?.rowFor) return ctx.scores.rowFor(id);
-      const [{ scopeOf, targetHorizons }, { metricsRequest, rowsFrom, sortRows }] = await Promise.all([
+      const [{ scopeOf, targetHorizons }, { metricsRequest, rowsFrom, sortRows, datesLabel, horizonsLabel }] = await Promise.all([
         import("../sections/scope.js"),
         import("../sections/scores/model.js"),
       ]);
@@ -132,8 +132,20 @@ function build(body, ctx) {
       const { ranked, unranked, ranks } = sortRows(rows, sortKey, !!st.scores?.rev);
       fallbackOrder = [...ranked, ...unranked].map((r) => r.id);
       const rank = ranks.get(id) ?? null;
-      const locLabel = sc.place === "current" ? (manifest.locationById.get(st.location)?.name || st.location) : sc.place === "US" ? "US" : "All locations";
-      const sText = [locLabel, sc.seasons.length === allSeasons.length ? "All seasons" : sc.seasons.map((x) => manifest.seasonById.get(x)?.label || x).join(", ")].filter(Boolean).join(" · ");
+      const cat = !!resp?.is_categorical || !!manifest.targetById.get(st.target)?.is_categorical;
+      const metricParts = [
+        cat ? (resp?.ordinal === false ? "Relative Log loss" : "Relative RPS") : "Relative WIS",
+        !cat && sc.scale === "log" && "log",
+        sc.fair && "shared only",
+        sc.rank === "selected" && "among selected",
+      ].filter(Boolean).join(" · ");
+      const locLabel = sc.place === "current" ? `${manifest.locationById.get(st.location)?.name || st.location} (chart place)` : sc.place === "US" ? "US" : "All locations";
+      const dText = datesLabel(sc, (x) => manifest.seasonById.get(x)?.label || x, allSeasons.length);
+      const datesTxt = (!sc.weeks && !sc.phase && sc.seasons.length === 1) ? `${dText} (full season)` : dText;
+      const hText = horizonsLabel(sc.horizons, availH, horizonUnit(manifest.targetById.get(st.target)));
+      const effBase = resp?.baseline_model || sc.baseline;
+      const baseText = effBase ? `vs ${manifest.label(effBase, [effBase])}` : null;
+      const sText = `Scores scope · ${[metricParts, locLabel, datesTxt, hText, baseText].filter(Boolean).join(" · ")}`;
       return { row: rows.find((r) => r.id === id), base: rows.find((r) => r.baseline), scope: sc, baseline: resp?.baseline_model || sc.baseline, scopeText: sText, rank, of: rank != null ? ranked.length : null };
     };
     const ctxRow = resolveRow();
@@ -214,7 +226,7 @@ function build(body, ctx) {
     if (row.isCategorical) {
       nums.replaceChildren(scopeLine, h("div", { class: "ms-num-row" },
         r.rank != null ? cell("Rank", `${r.rank}`, r.of ? `of ${r.of}` : null) : null,
-        cell(row.ordinal === false ? "Rel. Log" : "Rel. RPS", row.rel == null ? DASH : row.rel.toFixed(2), row.rel == null ? null : row.rel < 1 ? "better than baseline" : row.rel > 1 ? "worse than baseline" : "baseline"),
+        cell(row.ordinal === false ? "Rel. Log" : "Rel. RPS", row.rel == null ? DASH : row.rel.toFixed(3), row.rel == null ? null : row.rel < 1 ? "better than baseline" : row.rel > 1 ? "worse than baseline" : "baseline"),
         row.ordinal !== false ? cell("RPS", row.rps == null ? DASH : row.rps.toFixed(3)) : null,
         cell("Log loss", row.logScore == null ? DASH : row.logScore.toFixed(2)),
         cell("Brier", row.brier == null ? DASH : row.brier.toFixed(3)),
@@ -224,7 +236,7 @@ function build(body, ctx) {
     }
     nums.replaceChildren(scopeLine, h("div", { class: "ms-num-row" },
       r.rank != null ? cell("Rank", `${r.rank}`, r.of ? `of ${r.of}` : null) : null,
-      cell("Rel. WIS", row.rel == null ? DASH : row.rel.toFixed(2), row.rel == null ? null : row.rel < 1 ? "better than baseline" : row.rel > 1 ? "worse than baseline" : "baseline"),
+      cell("Rel. WIS", row.rel == null ? DASH : row.rel.toFixed(3), row.rel == null ? null : row.rel < 1 ? "better than baseline" : row.rel > 1 ? "worse than baseline" : "baseline"),
       cell("WIS", f(row.wis)),
       cell("MAE", f(row.mae)),
       cell("50%", row.cov50 == null ? DASH : `${Math.round(row.cov50)}%`, "coverage"),

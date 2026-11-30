@@ -230,7 +230,7 @@ export function mount(el, ctx) {
     if (!fin(x)) return "–";
     const vf = valueFormat(manifest.targetById.get(store.get().target));
     switch (id) {
-      case "relwis": return x.toFixed(2);
+      case "relwis": return x.toFixed(3);
       case "wis_rate": case "rate": case "f_rate": return x.toFixed(2);
       case "cov95": return `${Math.round(x)}%`;
       case "trend": return `${x > 0 ? "+" : ""}${x.toFixed(1)}%`;

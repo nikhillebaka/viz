@@ -27,7 +27,9 @@ from viz.core.metrics import (
     compute_pairwise_relative_wis,
     compute_pairwise_relative_wis_indexed,
     find_common_tasks,
+    find_common_tasks_with_subset,
     intersect_task_keys,
+    largest_common_subset,
     model_task_keys,
     score_forecasts,
     score_pmf_forecasts,
@@ -81,6 +83,42 @@ def _common_tasks_frame(
         for idx, ec in enumerate(extra_task_ids):
             data[ec] = [str(t[3 + idx]) for t in task_list]
     return pl.DataFrame(data)
+
+
+def _describe_common_tasks(
+    common_task_set: Optional[Set[Tuple[Any, ...]]],
+    inc_models: List[str],
+    exc_models: List[str],
+    status: str,
+    model_meta_stats: Dict[str, Dict[str, Any]],
+    fallback_mids: Iterable[str],
+) -> Tuple[Optional[Set[Tuple[Any, ...]]], Optional[List[str]], Optional[List[str]], str, Optional[str]]:
+    if status == "ok":
+        msg = f"Evaluated strictly on {len(common_task_set or ()):,} shared tasks across all {len(inc_models)} models."
+        return common_task_set, inc_models, [], "ok", msg
+    if status == "partial_subset":
+        total_eligible = len(inc_models) + len(exc_models)
+        ex_preview = ", ".join(exc_models[:3]) + (f" (+{len(exc_models) - 3} more)" if len(exc_models) > 3 else "")
+        msg = (
+            f"No tasks shared by all {total_eligible} models — evaluated on "
+            f"{len(common_task_set or ()):,} shared tasks across the largest overlapping subset "
+            f"({len(inc_models)} of {total_eligible} models; excluded: {ex_preview})."
+        )
+        return common_task_set, inc_models, exc_models, "partial_subset", msg
+    if status == "single_model":
+        return None, None, None, "single_model", "Common tasks requires at least two models to compute an intersection."
+    disjoint_examples = []
+    for mid in list(fallback_mids)[:3]:
+        m_dates = model_meta_stats.get(mid, {}).get("available_scope_dates", [])
+        if m_dates:
+            disjoint_examples.append(f"{mid} ({m_dates[0][:4]}–{m_dates[-1][:4]})")
+    ex_str = ", ".join(disjoint_examples)
+    msg = (
+        f"Zero common tasks found across any pair of selected models in this evaluation scope. "
+        f"Models have disjoint forecast rounds (e.g. {ex_str}). "
+        f"Turn off Common Tasks to evaluate each model on its active forecast rounds."
+    )
+    return set(), [], list(fallback_mids), "empty_disjoint", msg
 
 
 def _finite_or_none(v: Any) -> Optional[float]:
@@ -248,6 +286,8 @@ class EvaluationResult:
     common_task_message: Optional[str]
     common_tasks_count: Optional[int]
     rankings: List[Dict[str, Any]]
+    common_task_models: Optional[List[str]] = None
+    common_task_excluded_models: Optional[List[str]] = None
     validation_warnings: List[str] = field(default_factory=list)
     window: Optional[Dict[str, Any]] = None
     is_categorical: bool = False
@@ -277,6 +317,8 @@ class EvaluationResult:
             "common_task_status": self.common_task_status,
             "common_task_message": self.common_task_message,
             "common_tasks_count": self.common_tasks_count,
+            "common_task_models": self.common_task_models,
+            "common_task_excluded_models": self.common_task_excluded_models,
             "is_categorical": self.is_categorical,
             "ordinal": self.ordinal,
             "rank_metric": self.rank_metric,
@@ -711,18 +753,29 @@ class EvaluationEngine:
             loc_key, g = item
             loc = str(loc_key[0] if isinstance(loc_key, tuple) else loc_key)
             if sc.fair_flag and len(scope_idxs) > 1:
-                shared = (
-                    g.filter(pl.col("_m").is_in(scope_idxs))
-                    .select(["_m", *task_cols])
-                    .unique()
-                    .group_by(task_cols)
-                    .agg(pl.len().alias("_k"))
-                    .filter(pl.col("_k") == len(scope_idxs))
-                    .select(task_cols)
-                )
-                if shared.is_empty():
-                    return None
-                g = g.join(shared, on=task_cols, how="semi")
+                g_scope = g.filter(pl.col("_m").is_in(scope_idxs)).select(["_m", *task_cols]).unique()
+                per_m_tasks: Dict[int, Set[Tuple[Any, ...]]] = {}
+                for row in g_scope.iter_rows():
+                    per_m_tasks.setdefault(int(row[0]), set()).add(row[1:])
+                present_idxs = [idx for idx in scope_idxs if idx in per_m_tasks]
+                if len(present_idxs) > 1:
+                    included_idxs, shared_set = largest_common_subset(
+                        {idx: per_m_tasks[idx] for idx in present_idxs},
+                        preferred_id=base_idx,
+                    )
+                    if not shared_set or len(included_idxs) < 2:
+                        return None
+                    schema = {c: g.schema[c] for c in task_cols}
+                    shared_df = pl.DataFrame(
+                        {c: [t[i] for t in shared_set] for i, c in enumerate(task_cols)},
+                        schema=schema,
+                    )
+                    keep_idxs = (
+                        included_idxs
+                        if (base_idx is None or base_idx in scope_idxs)
+                        else [*included_idxs, base_idx]
+                    )
+                    g = g.filter(pl.col("_m").is_in(keep_idxs)).join(shared_df, on=task_cols, how="semi")
 
             stats = g.group_by("_m").agg(
                 pl.col("wis").mean().alias("wis"),
@@ -1242,42 +1295,48 @@ class EvaluationEngine:
         common_task_set: Optional[Set[Tuple[Any, ...]]] = None
         common_task_status = "none"
         common_task_message: Optional[str] = None
+        common_task_models: Optional[List[str]] = None
+        common_task_excluded_models: Optional[List[str]] = None
+        included_set: Optional[Set[str]] = None
+        excluded_set: Set[str] = set()
 
         eval_source_frames: Dict[str, pl.DataFrame] = {}
         for m in requested_model_ids:
             if m in model_dfs:
                 eval_source_frames[m] = model_dfs[m]
-            elif m in submitted_keys:
-                eval_source_frames[m] = submitted_keys[m]
             elif m in sub_tdf_by_mid:
                 eval_source_frames[m] = sub_tdf_by_mid[m]
+        if not eval_source_frames:
+            for m in requested_model_ids:
+                if m in submitted_keys:
+                    eval_source_frames[m] = submitted_keys[m]
 
         if fair_flag and len(eval_source_frames) > 1:
-            common_task_set = find_common_tasks(
+            raw_set, inc_models, exc_models, raw_status = find_common_tasks_with_subset(
                 eval_source_frames,
                 target=target,
                 locations=locations_filter,
                 reference_dates=dates_filter,
                 extra_task_ids=extra_cols,
+                preferred_model=baseline_id,
             )
-            if not common_task_set:
-                common_task_status = "empty_disjoint"
-                disjoint_examples = []
-                for mid in list(eval_source_frames.keys())[:3]:
-                    m_dates = model_meta_stats.get(mid, {}).get("available_scope_dates", [])
-                    if m_dates:
-                        disjoint_examples.append(f"{mid} ({m_dates[0][:4]}–{m_dates[-1][:4]})")
-                ex_str = ", ".join(disjoint_examples)
-                common_task_message = (
-                    f"Zero common tasks found across the selected models in this evaluation scope. "
-                    f"Models have disjoint forecast rounds (e.g. {ex_str}). "
-                    f"Turn off Common Tasks to evaluate each model on its active forecast rounds."
-                )
-            else:
-                common_task_status = "ok"
-                common_task_message = (
-                    f"Evaluated strictly on {len(common_task_set):,} shared tasks across all {len(eval_source_frames)} models."
-                )
+            (
+                common_task_set,
+                common_task_models,
+                common_task_excluded_models,
+                common_task_status,
+                common_task_message,
+            ) = _describe_common_tasks(
+                raw_set,
+                inc_models,
+                exc_models,
+                raw_status,
+                model_meta_stats,
+                eval_source_frames.keys(),
+            )
+            if common_task_status in ("ok", "partial_subset"):
+                included_set = set(inc_models)
+                excluded_set = set(exc_models)
         elif fair_flag and len(eval_source_frames) <= 1:
             common_task_status = "single_model"
             common_task_message = "Common tasks requires at least two models to compute an intersection."
@@ -1288,6 +1347,8 @@ class EvaluationEngine:
             common_tasks_arg = _common_tasks_frame(common_task_set, extra_task_ids=extra_cols)
 
             for mid, sub_tdf in sub_tdf_by_mid.items():
+                if included_set is not None and mid not in included_set and (mid != baseline_id or mid in excluded_set):
+                    continue
                 if (window_filter is not None or horizon_set is not None) and dates_filter:
                     sub_tdf = sub_tdf.filter(pl.col("reference_date").is_in(dates_filter))
                     if sub_tdf.is_empty():
@@ -1313,7 +1374,12 @@ class EvaluationEngine:
                 if sc:
                     scores_by_model[mid] = sc
 
-            if model_dfs:
+            fb_items = [
+                (mid, df)
+                for mid, df in model_dfs.items()
+                if included_set is None or mid in included_set or (mid == baseline_id and mid not in excluded_set)
+            ]
+            if fb_items:
                 def _score_fb(df: pl.DataFrame) -> Dict[str, Any]:
                     return score_forecasts(
                         df,
@@ -1330,7 +1396,7 @@ class EvaluationEngine:
                         return_task_df=True,
                     )
 
-                for mid, sc in zip(list(model_dfs.keys()), ordered_map(_score_fb, list(model_dfs.values()))):
+                for (mid, _), sc in zip(fb_items, ordered_map(_score_fb, [df for _, df in fb_items])):
                     if sc:
                         scores_by_model[mid] = sc
 
@@ -1424,7 +1490,7 @@ class EvaluationEngine:
 
             pending_truth = False
             no_location = False
-            if has_data and sc is None and common_task_status != "empty_disjoint":
+            if has_data and sc is None and common_task_status != "empty_disjoint" and mid not in excluded_set:
                 if not _model_supports_quantile_target(mid):
                     pending_truth = False
                     no_location = True
@@ -1452,7 +1518,9 @@ class EvaluationEngine:
                 seasons_str = ", ".join(selected_seasons) if selected_seasons else "selected scope"
                 act_str = ", ".join(m_stat.get("active_seasons", []))
                 status_note = f"Not active in {seasons_str}" + (f" (Active: {act_str})" if act_str else "")
-                if common_task_status == "empty_disjoint" and has_data:
+                if mid in excluded_set:
+                    status_note = "Excluded from shared subset (no overlapping tasks)"
+                elif common_task_status == "empty_disjoint" and has_data:
                     status_note = "Disjoint rounds from other models"
                 elif pending_truth:
                     status_note = "Awaiting truth: no observations yet for these target weeks"
@@ -1469,7 +1537,7 @@ class EvaluationEngine:
                     "is_local": is_local,
                     "is_synthetic": all_models.get(mid, {}).get("is_synthetic", False),
                     "synthetic_config": all_models.get(mid, {}).get("synthetic_config"),
-                    "has_data_in_scope": False if (not has_data or pending_truth or no_location) else (common_task_status != "empty_disjoint"),
+                    "has_data_in_scope": False if (not has_data or pending_truth or no_location or mid in excluded_set) else (common_task_status != "empty_disjoint"),
                     "pending_truth": pending_truth,
                     "status_note": status_note,
                     "weeks_won": None,
@@ -1633,6 +1701,8 @@ class EvaluationEngine:
             common_task_status=common_task_status,
             common_task_message=common_task_message,
             common_tasks_count=len(common_task_set) if common_task_set is not None else None,
+            common_task_models=common_task_models,
+            common_task_excluded_models=common_task_excluded_models,
             rankings=comparisons,
             validation_warnings=validation_warnings,
             window=window_filter.describe() if window_filter is not None else None,
@@ -1715,6 +1785,60 @@ class EvaluationEngine:
         ):
             self._restrict_frames_non_negative(pmf_dfs)
 
+        common_task_set: Optional[Set[Tuple[Any, ...]]] = None
+        common_task_status = "none"
+        common_task_message: Optional[str] = None
+        common_task_models: Optional[List[str]] = None
+        common_task_excluded_models: Optional[List[str]] = None
+        excluded_set: Set[str] = set()
+        pmf_source = {m: pmf_dfs[m] for m in requested_model_ids if m in pmf_dfs}
+        if fair_flag and len(pmf_source) > 1:
+            raw_set, inc_models, exc_models, raw_status = find_common_tasks_with_subset(
+                pmf_source,
+                target=target,
+                locations=locations_filter,
+                reference_dates=dates_filter,
+                extra_task_ids=extra_cols,
+                output_type="pmf",
+                preferred_model=baseline_id,
+            )
+            (
+                common_task_set,
+                common_task_models,
+                common_task_excluded_models,
+                common_task_status,
+                common_task_message,
+            ) = _describe_common_tasks(
+                raw_set,
+                inc_models,
+                exc_models,
+                raw_status,
+                model_meta_stats,
+                pmf_source.keys(),
+            )
+            if common_task_status in ("ok", "partial_subset"):
+                included_set = set(inc_models)
+                excluded_set = set(exc_models)
+                common_frame = _common_tasks_frame(common_task_set, extra_task_ids=extra_cols)
+                kept_pmfs: Dict[str, pl.DataFrame] = {}
+                for mid, df in pmf_dfs.items():
+                    if mid not in included_set and (mid != baseline_id or mid in excluded_set):
+                        continue
+                    if isinstance(common_frame, pl.DataFrame):
+                        join_cols = [c for c in list(TASK_KEY_COLS) + extra_cols if c in df.columns and c in common_frame.columns]
+                        aligned = common_frame.select([pl.col(c).cast(df.schema[c]) for c in join_cols])
+                        sub = df.join(aligned, on=join_cols, how="semi")
+                    else:
+                        sub = df
+                    if not sub.is_empty():
+                        kept_pmfs[mid] = sub
+                pmf_dfs = kept_pmfs
+            elif common_task_status == "empty_disjoint":
+                pmf_dfs = {}
+        elif fair_flag and len(pmf_source) <= 1:
+            common_task_status = "single_model"
+            common_task_message = "Common tasks requires at least two models to compute an intersection."
+
         scores_by_model: Dict[str, Dict[str, Any]] = {}
         if pmf_dfs:
             def _score_pmf(df: pl.DataFrame) -> Dict[str, Any]:
@@ -1772,13 +1896,20 @@ class EvaluationEngine:
             sc = scores_by_model.get(mid)
             is_local = all_models[mid].get("is_local", False)
             if not has_data or sc is None:
+                status_note = (
+                    "Excluded from shared subset (no overlapping tasks)"
+                    if mid in excluded_set
+                    else "Disjoint rounds from other models"
+                    if common_task_status == "empty_disjoint" and has_data
+                    else "Awaiting categorical truth or no PMF forecasts in scope"
+                )
                 comparisons.append({
                     "model_id": mid,
                     "is_local": is_local,
                     "is_synthetic": False,
                     "has_data_in_scope": False,
-                    "pending_truth": mid in pmf_dfs,
-                    "status_note": "Awaiting categorical truth or no PMF forecasts in scope",
+                    "pending_truth": False if (mid in excluded_set or common_task_status == "empty_disjoint") else (mid in pmf_dfs),
+                    "status_note": status_note,
                     "active_seasons": m_stat.get("active_seasons", []),
                     "scope_rounds_available": m_stat.get("available_scope_dates_count", 0),
                     "scope_rounds_total": total_scope_dates_count,
@@ -1837,9 +1968,11 @@ class EvaluationEngine:
             scope_dates=dates_filter,
             baseline_model=effective_baseline,
             fair_intersection=fair_flag,
-            common_task_status="none",
-            common_task_message=None,
-            common_tasks_count=None,
+            common_task_status=common_task_status,
+            common_task_message=common_task_message,
+            common_tasks_count=len(common_task_set) if common_task_set is not None else None,
+            common_task_models=common_task_models,
+            common_task_excluded_models=common_task_excluded_models,
             is_categorical=True,
             ordinal=ordinal,
             rank_metric=rank_col,
@@ -1847,7 +1980,7 @@ class EvaluationEngine:
             validation_warnings=sorted(set(self.loader.get_validation_warnings(requested_model_ids))),
             window=window_filter.describe() if window_filter is not None else None,
             locations_filter=locations_filter,
-            common_task_set=None,
+            common_task_set=common_task_set,
             window_filter=window_filter,
             aggregate_locations=agg_locs,
             extra_task_ids=tuple(extra_cols),

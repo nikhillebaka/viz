@@ -44,6 +44,7 @@ export function mountShell(root, ctx, { pickLocation = false } = {}) {
   /* ---------- fixed bubbles ---------- */
   // labels are filled in below (a pill only gets a label element when it starts with text)
   const backBtn = pill({ label: "← Chart", className: "app-globe-back" });
+  const globeBtn = pill({ icon: icon.globe, ariaLabel: "Globe", className: "app-globe-btn" });
   const modelsBtn = pill({ label: "Models", dots: [], chevron: true, className: "app-models" });
   const placeBtn = pill({ label: "Location", chevron: true, className: "app-place" });
   const quantTargets = manifest.targets.filter((t) => !t.is_categorical);
@@ -52,11 +53,13 @@ export function mountShell(root, ctx, { pickLocation = false } = {}) {
   const briefingBtn = pill({ label: "Briefing", className: "app-briefing-btn" });
   const themeBtn = pill({ icon: icon.theme, ariaLabel: "Light or dark", className: "app-theme" });
   for (const b of [modelsBtn, placeBtn, targetBtn]) b?.setAttribute("aria-haspopup", b === targetBtn ? "menu" : "dialog");
-  tl.append(...[backBtn, modelsBtn, placeBtn, targetBtn, briefingBtn].filter(Boolean));
+  tl.append(...[backBtn, globeBtn, modelsBtn, placeBtn, targetBtn, briefingBtn].filter(Boolean));
   tr.append(themeBtn);
+  tooltip(globeBtn, "Globe", { placement: "bottom" });
   tooltip(themeBtn, "Light or dark", { placement: "bottom" });
 
   const openPicker = (name, anchor) => pickers[name]().then((open) => open(anchor, ctx)).catch((err) => console.error(`viz: the ${name} picker could not open`, err));
+  globeBtn.addEventListener("click", () => setGlobeOpen(true));
   modelsBtn.addEventListener("click", () => openPicker("models", modelsBtn));
   placeBtn.addEventListener("click", () => openPicker("location", placeBtn));
   targetBtn?.addEventListener("click", () => openTargetMenu(targetBtn, ctx));
@@ -94,7 +97,8 @@ export function mountShell(root, ctx, { pickLocation = false } = {}) {
   const glasses = [modelsBtn, placeBtn, targetBtn, briefingBtn, themeBtn].filter(Boolean).map((b) => glass(b));
   const [gModels, gPlace, gTarget] = glasses;
   const gBack = glass(backBtn);
-  glasses.push(gBack);
+  const gGlobe = glass(globeBtn);
+  glasses.push(gBack, gGlobe);
 
   const dimPills = [];
   const dimGlasses = [];
@@ -259,7 +263,7 @@ export function mountShell(root, ctx, { pickLocation = false } = {}) {
       globeHost?.remove();
       globeHost = null;
       document.body.style.overflow = prevBodyOverflow;
-      gModels.update(); gPlace.update(); gTarget?.update();
+      glasses.forEach((g) => g.update());
       dimGlasses.forEach((g) => g.update());
       if (updateHash && location.hash === "#globe") {
         history.replaceState(history.state, "", `${location.pathname}${location.search}`);

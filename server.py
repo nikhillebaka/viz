@@ -511,6 +511,8 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/auth/logout":
             self._handle_auth_logout(mgr)
         # Static frontend
+        elif path == "/favicon.ico":
+            self._serve_file(NEXT_DIR / "favicon.ico", "image/x-icon")
         elif path == "/next" or path.startswith("/next/"):
             self._serve_dir(path, "/next", NEXT_DIR)
         # Workspace endpoints
@@ -656,8 +658,15 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404, "File not found")
             return
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        if target.suffix in (".js", ".mjs"):
+        suffix = target.suffix.lower()
+        if suffix in (".js", ".mjs"):
             ctype = "text/javascript"
+        elif suffix == ".svg":
+            ctype = "image/svg+xml"
+        elif suffix == ".ico":
+            ctype = "image/x-icon"
+        elif suffix == ".png":
+            ctype = "image/png"
         if ctype.startswith("text/") or ctype in ("application/json", "image/svg+xml"):
             ctype += "; charset=utf-8"
         self._serve_file(target, ctype)
@@ -1266,7 +1275,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             "image/svg+xml",
             "application/javascript",
         )
-        immutable = file_path.suffix == ".woff2" or (
+        immutable = file_path.suffix.lower() in (".woff2", ".ico", ".png", ".svg") or (
             file_path.suffix == ".json" and "geo" in file_path.parts
         )
         with open(file_path, "rb") as f:

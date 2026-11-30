@@ -18,6 +18,7 @@ export const icon = {
   close: svg('<path d="M7 7l10 10M17 7L7 17"/>'),
   alert: svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.01"/>'),
   theme: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor" stroke="none"/>'),
+  globe: svg('<g stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="3.8" ry="8.5"/><path d="M4 9.1h16M4 14.9h16"/></g>'),
   more: svg('<circle cx="5.5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="18.5" cy="12" r="1.75"/>', ' style="fill:currentColor;stroke:none"'),
 };
 

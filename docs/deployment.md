@@ -31,7 +31,7 @@ Reference manifests live under [deploy/k8s/](../deploy/k8s/):
 - [networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml): only the ingress controller may connect to port `8501`. **Check how your controller runs before applying it** (namespace, and whether it uses `hostNetwork`); the file lists the variants, and the wrong selector blocks all traffic.
 - [oauth2-proxy.example.yaml](../deploy/k8s/oauth2-proxy.example.yaml): optional sign-in (OIDC such as UMass/CILogon, or GitHub).
 
-Multi-architecture images (`linux/amd64` + `linux/arm64`) are built by [container.yml](../.github/workflows/container.yml) after the Python and JS test suites pass. Pull requests build without pushing; only `main` and `v*` tags publish.
+Multi-architecture images (`linux/amd64` + `linux/arm64`) are built by [container.yml](../.github/workflows/container.yml) after the Python and JS test suites pass. Pull requests build without pushing; only `main` and `v*` tags publish, and pushing a `vX.Y.Z` git tag publishes strict semver image tags (`X.Y.Z`) alongside `vX.Y.Z` for cluster image updaters.
 
 The scheduler (`VIZ_AUTO_SYNC=1`) also builds US surveillance data into `/data/surveillance` on first start and refreshes admissions daily and the as-of archive weekly. Set `GITHUB_TOKEN` (a read-only token) to avoid GitHub's 60 requests/hour anonymous limit on shared egress IPs.
 

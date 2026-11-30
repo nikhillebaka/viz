@@ -282,7 +282,7 @@ export function buildGrid(resp, v, o = {}) {
   for (const x of values) if (fin(x)) count++;
   // what the colours mean, for the legend: the ramp's kind and the values at its ends (and middle)
   const legend = v.scale === "row" ? { kind: "seq", lo: "Low", hi: "High", note: "each row its own scale" }
-    : metric.kind === "rel" ? { kind: "div", lo: "½× · better", mid: "1.00", hi: "2× · worse", note: "vs baseline" }
+    : metric.kind === "rel" ? { kind: "div", lo: "½× · better", mid: "1.000", hi: "2× · worse", note: "vs baseline" }
     : metric.kind === "cov" ? { kind: "div", lo: "over 95%", mid: "95%", hi: "75% or less" }
     : metric.kind === "signed" ? { kind: "div", lo: v.metric === "trend" ? -50 : -gMax, mid: 0, hi: v.metric === "trend" ? 50 : gMax }
     : { kind: "seq", lo: 0, hi: gMax };

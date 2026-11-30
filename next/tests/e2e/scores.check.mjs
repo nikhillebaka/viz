@@ -1,5 +1,5 @@
 // Scores: the section mounts when scrolled to, ranks real models from /api/next/metrics with the baseline at
-// 1.00, sorts, opens a model's sheet, opens the Dates popover, and logs no errors.
+// 1.000, sorts, opens a model's sheet, opens the Dates popover, and logs no errors.
 // SCORES_SHOTS=<dir> saves screenshots for a visual pass.
 import { join } from "node:path";
 
@@ -25,7 +25,7 @@ export default async function scores(page, t) {
     t.ok(!s.error, "mounted");
     t.ok(/2025–26/.test(s.scope), `scope follows the chart's season (${s.scope})`);
     t.ok(s.ranked.length >= 3, `ranked rows (${s.ranked.join(", ")})`);
-    t.eq(s.base, "1.00", "baseline row at 1.00");
+    t.eq(s.base, "1.000", "baseline row at 1.000");
     t.ok(s.figs > 0, "figures drawn");
     await page.frames(3);
     await shot(page, "board");

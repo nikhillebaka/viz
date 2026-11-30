@@ -13,6 +13,8 @@ from viz.core.metrics import (
     compute_pinball_loss,
     score_forecasts,
     find_common_tasks,
+    find_common_tasks_with_subset,
+    largest_common_subset,
     STANDARD_23_QUANTILES,
     STANDARD_7_QUANTILES,
 )
@@ -149,6 +151,75 @@ class TestMetrics(unittest.TestCase):
         # Disjoint intersection across all 3
         common_disjoint = find_common_tasks({"m1": m1, "m2": m2, "m3": m3_disjoint}, target="wk inc flu hosp")
         self.assertEqual(len(common_disjoint), 0)
+
+    def test_largest_common_subset_and_fallback(self):
+        """Verify max-cardinality overlap fallback, baseline preference, task-count tiebreak, and disjoint exit."""
+        t1, t2, t3, t4, t5, t6 = (
+            ("2025-01-04", "01", 0),
+            ("2025-01-11", "01", 0),
+            ("2025-01-18", "01", 0),
+            ("2025-01-25", "01", 0),
+            ("2025-02-01", "01", 0),
+            ("2025-02-08", "01", 0),
+        )
+        # Full overlap fast path
+        inc_all, shared_all = largest_common_subset({"a": {t1, t2}, "b": {t2, t3}}, preferred_id="b")
+        self.assertEqual(inc_all, ["a", "b"])
+        self.assertEqual(shared_all, {t2})
+
+        # Partial subset: 3 of 4 overlap on {t1, t2} while "d" is disjoint
+        inc_p, shared_p = largest_common_subset({"a": {t1, t2}, "b": {t1, t2}, "c": {t1, t2}, "d": {t6}}, preferred_id="a")
+        self.assertEqual(inc_p, ["a", "b", "c"])
+        self.assertEqual(shared_p, {t1, t2})
+
+        # Tiebreak at k_max=2: {base, m2} has 1 task, {m1, m2} has 3 tasks -> preferred baseline wins
+        inc_pref, shared_pref = largest_common_subset(
+            {"m1": {t1, t2, t3}, "m2": {t1, t2, t3, t4}, "base": {t4}},
+            preferred_id="base",
+        )
+        self.assertEqual(set(inc_pref), {"m2", "base"})
+        self.assertEqual(shared_pref, {t4})
+
+        # Without preferred model, more shared tasks wins
+        inc_cnt, shared_cnt = largest_common_subset({"m1": {t1, t2, t3}, "m2": {t1, t2, t3, t4}, "m3": {t4}})
+        self.assertEqual(inc_cnt, ["m1", "m2"])
+        self.assertEqual(shared_cnt, {t1, t2, t3})
+
+        # Pairwise disjoint returns empty
+        inc_none, shared_none = largest_common_subset({"a": {t1}, "b": {t2}, "c": {t5}})
+        self.assertEqual((inc_none, shared_none), ([], set()))
+
+        def df_of(tasks):
+            return pl.DataFrame([
+                {
+                    "reference_date": d,
+                    "location": loc,
+                    "horizon": h,
+                    "target": "wk inc flu hosp",
+                    "output_type": "quantile",
+                    "output_type_id": 0.5,
+                    "value": 10.0,
+                }
+                for d, loc, h in tasks
+            ])
+
+        shared_ok, inc, exc, st = find_common_tasks_with_subset({"m1": df_of([t1, t2]), "m2": df_of([t2, t3])})
+        self.assertEqual((st, inc, exc, shared_ok), ("ok", ["m1", "m2"], [], {t2}))
+
+        shared_sub, inc_s, exc_s, st_s = find_common_tasks_with_subset(
+            {"base": df_of([t1, t2]), "m1": df_of([t1, t2]), "m_late": df_of([t6])},
+            preferred_model="base",
+        )
+        self.assertEqual(st_s, "partial_subset")
+        self.assertEqual(inc_s, ["base", "m1"])
+        self.assertEqual(exc_s, ["m_late"])
+        self.assertEqual(shared_sub, {t1, t2})
+
+        shared_bad, inc_b, exc_b, st_b = find_common_tasks_with_subset({"a": df_of([t1]), "b": df_of([t2])})
+        self.assertEqual(st_b, "empty_disjoint")
+        self.assertEqual(inc_b, [])
+        self.assertEqual(exc_b, ["a", "b"])
+        self.assertEqual(shared_bad, set())
 
     def test_wis_golden_analytical_verification(self):
         """

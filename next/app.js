@@ -12,17 +12,20 @@ import {
   HUB_GONE_MESSAGE,
 } from "./lib/api.js";
 import { createStore } from "./lib/store.js";
-import { h, storage } from "./lib/dom.js";
+import { h, onThemeChange, storage } from "./lib/dom.js";
 import { DAY, parseIso } from "./lib/scale.js";
 import { activeLayer } from "./ui/floating.js";
 import { setHubsContext } from "./features/Hubs.js";
 import { fromLists, chartedBySlot, setShowAll, setBaseline, isCharted, chart } from "./features/selection.js";
-import { KEYS, defaults, defaultDate, defaultDims, targetDimSpecs, readUrl, syncUrl, parseLevels, isValidScoreCol, sanitizeScoresForTarget } from "./features/url.js";
+import { KEYS, defaults, defaultDate, defaultDims, targetDimSpecs, parseUrl, expandSearch, syncUrl, parseLevels, isValidScoreCol, sanitizeScoresForTarget } from "./features/url.js";
 import { mountShell, storedTheme } from "./features/Shell.js";
 import { parseLayers } from "./features/chart/layers.js";
 import { classifyHubGeo } from "./geo/picker_geo.js";
 
 const root = document.getElementById("app");
+const syncThemeColor = (t) => document.querySelector('meta[name="theme-color"]')?.setAttribute("content", t === "light" ? "#fafafb" : "#0b0b0b");
+syncThemeColor(document.documentElement.dataset.theme);
+onThemeChange(syncThemeColor);
 const hubKey = (id, name) => (id ? `viz.h.${id}.${name}` : `viz.${name}`);
 const geoKey = (manifest) => `viz.geo.${classifyHubGeo(manifest).kind}.location`;
 
@@ -562,12 +565,13 @@ async function boot() {
     return;
   }
 
-  const initialUrl = readUrl(manifest);
+  const initialSearch = await expandSearch(location.search);
+  const initialUrl = parseUrl(initialSearch, manifest);
   mountContext(manifest, { catalog, initialUrl });
 
   // a link that names models from a live hub that isn't synced here: say so, with a way to sync it
   {
-    const named = (new URLSearchParams(location.search).get("models") || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const named = (new URLSearchParams(initialSearch).get("models") || "").split(",").map((x) => x.trim()).filter(Boolean);
     const missing = named.filter((id) => /^[a-z][a-z0-9_]*:/.test(id) && !id.startsWith("local:") && !manifest.modelById.has(id));
     if (missing.length && manifest.mode !== "web") {
       const hubId = missing[0].split(":")[0], hub = (manifest.hubs || []).find((x) => x.id === hubId);

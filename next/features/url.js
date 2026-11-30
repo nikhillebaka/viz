@@ -18,8 +18,10 @@ import { create, fromLists, chartedBySlot } from "./selection.js";
 import { parseLayers } from "./chart/layers.js";
 
 /** The parameters this module owns, in the order they are written. */
-export const KEYS = Object.freeze(["hub", "target", "loc", "date", "models", "chart", "all", "base", "pi", "rulers", "focus", "lay", "traj",
+export const KEYS = Object.freeze(["z", "hub", "target", "loc", "date", "models", "chart", "all", "base", "pi", "rulers", "focus", "lay", "traj",
   "ss", "wk", "ph", "hz", "pl", "fair", "bl", "rk", "sc", "sort", "cols", "open", "hm", "mp", "pk"]);
+
+export const COMPRESS_MIN_LEN = 200;
 
 /** Normalizes `targetMeta.dimensions` (server dict or array) to `{ name, values, default }[]`. */
 export function targetDimSpecs(targetMeta) {
@@ -147,6 +149,59 @@ export function nearestRound(iso, manifest) {
 
 const isModel = (manifest, id) => !!id && id !== manifest.baseline && manifest.modelById.has(id);
 
+function modelSets(manifest) {
+  const selectable = (manifest?.models || []).filter((m) => isModel(manifest, m.id));
+  const sets = [["*", selectable.map((m) => m.id)]];
+  const desig = selectable.filter((m) => m.designated).map((m) => m.id);
+  if (desig.length) sets.push(["@designated", desig]);
+  const local = selectable.filter((m) => m.source === "local" || m.source === "synthetic").map((m) => m.id);
+  if (local.length) sets.push(["@local", local]);
+  const repo = selectable.filter((m) => !m.source || m.source === "repo").map((m) => m.id);
+  if (repo.length) sets.push(["@repo", repo]);
+  const byHub = new Map();
+  for (const m of selectable) {
+    if (m.source === "hub" && m.hub) {
+      if (!byHub.has(m.hub)) byHub.set(m.hub, []);
+      byHub.get(m.hub).push(m.id);
+    }
+  }
+  for (const [hubId, ids] of byHub) sets.push([`@hub:${hubId}`, ids]);
+  return new Map(sets);
+}
+
+function decodeModels(raw, manifest) {
+  if (raw == null || raw.trim() === "none") return [];
+  const sets = modelSets(manifest);
+  const picked = new Set();
+  for (const part of raw.split(",")) {
+    const tok = part.trim();
+    if (!tok) continue;
+    if (isModel(manifest, tok)) { picked.add(tok); continue; }
+    if (sets.has(tok)) { for (const id of sets.get(tok)) picked.add(id); continue; }
+    if (tok.startsWith("-")) picked.delete(tok.slice(1));
+  }
+  return [...picked];
+}
+
+function encodeModels(selected, manifest) {
+  if (!selected.length) return { param: "none", decoded: [] };
+  const plain = selected.join(",");
+  if (selected.length < 4 || plain.length < 40) return { param: plain, decoded: selected };
+  const selSet = new Set(selected);
+  let best = null;
+  for (const [tok, ids] of modelSets(manifest)) {
+    if (ids.length < 4) continue;
+    const baseSet = new Set(ids);
+    const missing = ids.filter((id) => !selSet.has(id));
+    const extra = selected.filter((id) => !baseSet.has(id));
+    const cand = [tok, ...missing.map((id) => `-${id}`), ...extra].join(",");
+    const exact = missing.length === 0 && extra.length === 0 && cand.length < plain.length;
+    const delta = cand.length <= plain.length - 24 && cand.length < plain.length * 0.75;
+    if ((exact || delta) && (best == null || cand.length < best.length)) best = cand;
+  }
+  return best != null ? { param: best, decoded: decodeModels(best, manifest) } : { param: plain, decoded: selected };
+}
+
 /**
  * Reads the parameters this module owns. Pure.
  * @param {string | URLSearchParams} search a query string ("?a=b" or "a=b") or params
@@ -177,7 +232,7 @@ export function parseUrl(search, manifest) {
   const baseline = q.has("base") ? q.get("base") !== "0" : undefined;
   if (q.has("models") || q.has("chart")) {
     const raw = q.get("models");
-    const selected = raw == null || raw.trim() === "none" ? [] : raw.split(",").map((s) => s.trim()).filter((id) => isModel(manifest, id));
+    const selected = decodeModels(raw, manifest);
     const flags = { showAll: !!showAll, baseline: baseline !== false };
     if (q.has("chart")) {
       const charted = q.get("chart").split(",").map((s) => (isModel(manifest, s.trim()) ? s.trim() : null));
@@ -257,7 +312,7 @@ const list = (q, k) => (q.get(k) || "").split(",").map((s) => s.trim()).filter(B
 export const isHorizonKey = (k) => /^h-?\d+$/.test(String(k || ""));
 export { hasUsLocation };
 
-const VALID_SCORE_COLS = new Set(["delta", "wins", "per100k", "sharp", "cov80"]);
+const VALID_SCORE_COLS = new Set(["delta", "wins", "per100k", "sharp", "cov80", "horizons"]);
 const QUANT_SORTS = new Set(["rel", "wis", "mae", "cov50", "cov80", "cov95", "delta", "per100k", "sharp", "wins", "n", "name"]);
 const CAT_SORTS = new Set(["rel", "rps", "logScore", "brier", "hitMode", "n", "name"]);
 /** @returns {boolean} `c` is a leaderboard optional column (a fixed one or an `h<n>` horizon) */
@@ -373,9 +428,10 @@ export function writeUrl(state, manifest, search = "") {
   if (sel) {
     const bySlot = chartedBySlot(sel);
     if (!sameList(sel.selected, d.sel.selected) || !sameList(bySlot, chartedBySlot(d.sel))) {
-      p.push(["models", sel.selected.length ? sel.selected.join(",") : "none"]);
-      // the charted five only when they aren't what the model list alone would give
-      if (!sameList(bySlot, chartedBySlot(create({ selected: sel.selected })))) p.push(["chart", bySlot.map((id) => id ?? "").join(",")]);
+      const { param, decoded } = encodeModels(sel.selected, manifest);
+      p.push(["models", param]);
+      // the charted five only when they aren't what the decoded model list alone would give
+      if (!sameList(bySlot, chartedBySlot(create({ selected: decoded })))) p.push(["chart", bySlot.map((id) => id ?? "").join(",")]);
     }
     if (sel.showAll) p.push(["all", "1"]);
     if (!sel.baseline) p.push(["base", "0"]);
@@ -403,8 +459,110 @@ export function writeUrl(state, manifest, search = "") {
   for (const t of manifest.targets || []) for (const s of targetDimSpecs(t)) allDimKeys.add(`dim_${s.name}`);
   const q = search instanceof URLSearchParams ? search : new URLSearchParams(search);
   for (const [k, v] of q) if (!KEYS.includes(k) && !allDimKeys.has(k)) p.push([k, v]);
-  const enc = (s) => encodeURIComponent(s).replace(/%2C/gi, ",");
-  return p.length ? `?${p.map(([k, v]) => `${enc(k)}=${enc(v)}`).join("&")}` : "";
+  return serializePairs(p);
+}
+
+const encParam = (s) => encodeURIComponent(s).replace(/%2C/gi, ",");
+const serializePairs = (p) => (p.length ? `?${p.map(([k, v]) => `${encParam(k)}=${encParam(v)}`).join("&")}` : "");
+
+function toBase64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(str) {
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4));
+  const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function runStream(stream, bytes) {
+  const w = stream.writable.getWriter();
+  const r = stream.readable.getReader();
+  const chunks = [];
+  let len = 0;
+  const readAll = (async () => {
+    while (true) {
+      const { done, value } = await r.read();
+      if (done) break;
+      chunks.push(value);
+      len += value.byteLength;
+    }
+  })();
+  await w.write(bytes);
+  await w.close();
+  await readAll;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
+async function deflateRaw(text) {
+  if (typeof CompressionStream !== "function") return null;
+  try { return await runStream(new CompressionStream("deflate-raw"), new TextEncoder().encode(text)); }
+  catch { return null; }
+}
+
+async function inflateRaw(bytes) {
+  if (typeof DecompressionStream !== "function") return null;
+  try { return new TextDecoder().decode(await runStream(new DecompressionStream("deflate-raw"), bytes)); }
+  catch { return null; }
+}
+
+/**
+ * Compresses owned Viz query parameters (excluding `hub`, which stays plaintext for synchronous
+ * boot) into `z=<deflate-raw base64url>` whenever `search` exceeds `minLength` and shrinks.
+ * @param {string} search
+ * @param {import("../lib/api.js").Manifest | null} [manifest]
+ * @param {{ minLength?: number }} [opts]
+ * @returns {Promise<string>}
+ */
+export async function compressSearch(search, manifest = null, { minLength = COMPRESS_MIN_LEN } = {}) {
+  if (!search || search.length <= minLength) return search || "";
+  const allDimKeys = new Set();
+  for (const t of manifest?.targets || []) for (const s of targetDimSpecs(t)) allDimKeys.add(`dim_${s.name}`);
+  const isOwned = (k) => (k !== "hub" && k !== "z" && KEYS.includes(k)) || allDimKeys.has(k) || (!manifest && k.startsWith("dim_"));
+  const q = new URLSearchParams(search);
+  const hubs = [], inner = [], extra = [];
+  for (const [k, v] of q) {
+    if (k === "hub") hubs.push([k, v]);
+    else if (isOwned(k)) inner.push([k, v]);
+    else if (k !== "z") extra.push([k, v]);
+  }
+  if (!inner.length) return search;
+  const deflated = await deflateRaw(serializePairs(inner).slice(1));
+  if (!deflated) return search;
+  const zVal = toBase64Url(deflated);
+  const out = serializePairs([...hubs, ["z", zVal], ...extra]);
+  return out.length < search.length - 8 ? out : search;
+}
+
+/**
+ * Expands any `z=` parameter back into its query string, letting plaintext outer parameters win.
+ * Falls back cleanly without throwing when `z=` is corrupt or unsupported.
+ * @param {string} search
+ * @returns {Promise<string>}
+ */
+export async function expandSearch(search) {
+  if (!search) return "";
+  const q = search instanceof URLSearchParams ? search : new URLSearchParams(search);
+  if (!q.has("z")) return typeof search === "string" ? search : serializePairs([...q]);
+  const outer = new URLSearchParams();
+  for (const [k, v] of q) if (k !== "z") outer.set(k, v);
+  try {
+    const raw = fromBase64Url(q.get("z").trim());
+    const inflated = await inflateRaw(raw);
+    if (!inflated) return serializePairs([...outer]);
+    const merged = new URLSearchParams(inflated);
+    for (const [k, v] of outer) merged.set(k, v);
+    return serializePairs([...merged]);
+  } catch {
+    return serializePairs([...outer]);
+  }
 }
 
 /**
@@ -420,28 +578,35 @@ const WATCHED = ["hub", "target", "location", "date", "sel", "levels", "rulers",
 
 /**
  * Keeps the URL in step with the store: written with history.replaceState (no history entries),
- * debounced ~150 ms, and flushed when the page is hidden.
+ * debounced ~150 ms, compressed into `?z=` above 200 chars, and flushed synchronously when hidden.
  * @param {ReturnType<import("../lib/store.js").createStore>} store
  * @param {import("../lib/api.js").Manifest} manifest
  * @returns {() => void} stops (after a final write)
  */
 export function syncUrl(store, manifest) {
-  let timer = 0;
-  const write = () => {
-    clearTimeout(timer); timer = 0;
-    const next = writeUrl(store.get(), manifest, location.search);
+  let timer = 0, seq = 0, dirty = false;
+  const apply = (next) => {
     if (next !== location.search) history.replaceState(history.state, "", `${location.pathname}${next}${location.hash}`);
   };
-  const offStore = store.select(WATCHED, () => { clearTimeout(timer); timer = setTimeout(write, 150); });
-  const onHide = () => { if (timer) write(); };
+  const write = ({ sync = false } = {}) => {
+    clearTimeout(timer); timer = 0; dirty = false;
+    const my = ++seq;
+    const plain = writeUrl(store.get(), manifest, location.search);
+    if (sync || plain.length <= COMPRESS_MIN_LEN) { apply(plain); return; }
+    compressSearch(plain, manifest).then((next) => {
+      if (my === seq && !dirty) apply(next);
+    });
+  };
+  const offStore = store.select(WATCHED, () => { dirty = true; clearTimeout(timer); timer = setTimeout(() => write(), 150); });
+  const onHide = () => { if (dirty || timer) write({ sync: true }); };
   addEventListener("pagehide", onHide);
   write();
   return ({ flush = true } = {}) => {
-    const pending = !!timer;
+    const pending = dirty || !!timer;
     clearTimeout(timer);
     timer = 0;
     offStore();
     removeEventListener("pagehide", onHide);
-    if (flush && pending) write();
+    if (flush && pending) write({ sync: true });
   };
 }

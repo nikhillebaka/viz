@@ -391,7 +391,7 @@ export function mount(el, ctx) {
                   title: `${lbl(r.model_id)} · details`,
                   style: dotColor ? { "--c": dotColor } : null,
                 }, h("i"), lbl(r.model_id))),
-              h("td", { class: "num mono" }, r.model_id === baseId ? "1.00" : (typeof r.relative_crps === "number" ? r.relative_crps.toFixed(2) : "–")),
+              h("td", { class: "num mono" }, r.model_id === baseId ? "1.000" : (typeof r.relative_crps === "number" ? r.relative_crps.toFixed(3) : "–")),
               h("td", { class: "num mono" }, typeof r.crps === "number" ? vf.value(r.crps) : "–"),
               h("td", { class: "num mono" }, typeof r.energy_score === "number" ? vf.value(r.energy_score) : "–"),
               h("td", { class: "num mono" }, String(r.count ?? 0)),

@@ -123,7 +123,6 @@
   margin: var(--space-4) 0 var(--space-8); min-height: 1.3em;
   font-size: var(--text-small); color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.lp-globe-foot { padding: var(--space-6) var(--space-8) var(--space-4); border-top: var(--stroke-hairline) solid var(--fill-selected); }
 /* searching: everything else dims, matches get a ring, the best (what Enter picks) a stronger one */
 .lp-panel.filtering .lp-map [data-loc]:not(.match) { opacity: var(--opacity-disabled); }
 .lp-panel.filtering .lp-map .match:not(.on) { color: var(--ink-primary); box-shadow: inset 0 0 0 var(--stroke-hairline) var(--accent); }

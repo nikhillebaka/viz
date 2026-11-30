@@ -145,7 +145,8 @@
   --band-focus: 0.15;         /* interval fill, the focused model */
   --shade-forecast: rgba(255, 255, 255, 0.035); /* everything after the data cutoff */
 
-  /* scores: better (cool, 1) → same as baseline (5) → worse (warm, 9) */
+  /* scores: better (cool-2..cool-1..1) → same as baseline (5) → worse (warm, 9) */
+  --score-cool-2: #96eef8; --score-cool-1: #4cc2ea;
   --score-1: #4b92ea; --score-2: #3e77be; --score-3: #325e95; --score-4: #26466d; --score-5: #2e2e2e;
   --score-6: #65371b; --score-7: #894a22; --score-8: #af5d28; --score-9: #d7712e;
 
@@ -191,6 +192,7 @@
   --band-focus: 0.13;
   --shade-forecast: rgba(0, 0, 0, 0.045);
 
+  --score-cool-2: #0a225c; --score-cool-1: #084499;
   --score-1: #0267c7; --score-2: #4689db; --score-3: #75abef; --score-4: #a3ccff; --score-5: #ebebeb;
   --score-6: #f8b996; --score-7: #e19164; --score-8: #ca6a2b; --score-9: #b13f00;
 

@@ -17,8 +17,8 @@ import { scopeOf, setScope, targetHorizons } from "../scope.js";
 import { horizonUnit } from "../../lib/format.js";
 import { guideLink } from "../shared.js";
 import {
-  metricsRequest, rowsFrom, sortRows, sortSpecFor, SORTS, DEFAULT_SORT, relLevel, coverageLevel, SMALL, DASH,
-  fmtScore, fmtRel, fmtPct, fmtCount, fmtDelta, datesLabel, horizonsLabel, exportRows, delimited, exportName, cliCommand,
+  metricsRequest, rowsFrom, sortRows, sortSpecFor, SORTS, DEFAULT_SORT, relLevel, relMapColor, relScaleFor, coverageLevel, SMALL, DASH,
+  fmtScore, fmtRel, fmtPct, fmtCount, fmtDelta, datesLabel, horizonsLabel, scoredHorizons, exportRows, delimited, exportName, cliCommand,
 } from "./model.js";
 import { loadMetrics, loadQuick, hasMetrics } from "./data.js";
 import { openDates } from "./dates.js";
@@ -58,7 +58,6 @@ const BASE_COLS = ["rel", "wis", "mae", "cov50", "cov95", "n"];
 const PMF_BASE_COLS = ["rel", "rps", "logScore", "brier", "hitMode", "n"];
 const QUANT_BASE_OPTIONAL = ["delta", "wins", "per100k", "sharp", "cov80"];
 const PMF_BASE_OPTIONAL = ["delta"];
-const optionalColsFor = (cat, hs) => [...(cat ? PMF_BASE_OPTIONAL : QUANT_BASE_OPTIONAL), ...(hs || []).map((h) => `h${h}`)];
 const DEFAULT_UI = Object.freeze({ sort: DEFAULT_SORT, rev: false, cols: [], open: [] });
 const uiOf = (st) => ({ ...DEFAULT_UI, ...(st.scores || {}) });
 
@@ -113,11 +112,16 @@ export function mount(el, ctx) {
   const figSvgs = { cal: s("svg", { class: "sc-fig-svg" }), hz: s("svg", { class: "sc-fig-svg" }), anat: s("svg", { class: "sc-fig-svg sc-fig-anat" }) };
   const shareBtn = h("button", { type: "button", class: "sc-fig-toggle", onclick: () => { share = !share; drawFigures(); } });
   const plusBtn = h("button", { type: "button", class: "sc-plus", "aria-label": "Columns", html: icon.more, onclick: (e) => columnsMenu(e.currentTarget) });
+  const figsScope = h("p", { class: "sc-figs-scope", hidden: true });
   const figs = h("div", { class: "sc-figs" },
     h("figure", { class: "sc-fig" }, h("figcaption", { class: "sc-fig-title" }, "Calibration", h("span", { class: "sc-fig-sub" }, "coverage − nominal, pts")), figSvgs.cal),
     h("figure", { class: "sc-fig" }, h("figcaption", { class: "sc-fig-title" }, "Horizon", h("span", { class: "sc-fig-sub" }, "Rel. WIS by weeks ahead")), figSvgs.hz),
-    h("figure", { class: "sc-fig" }, h("figcaption", { class: "sc-fig-title" }, "Anatomy", h("span", { class: "sc-sep" }, "·"), shareBtn), h("div", { class: "sc-fig-scroll" }, figSvgs.anat)));
-  const root = h("div", { class: "sc" }, scopeLine, progress, notice, board, figs);
+    h("figure", { class: "sc-fig" },
+      h("figcaption", { class: "sc-fig-title" }, "Anatomy", h("span", { class: "sc-sep" }, "·"), shareBtn),
+      h("div", { class: "sc-fig-scroll" }, figSvgs.anat),
+      h("div", { class: "sc-key sc-fig-key" },
+        ...[["sc-c1", "spread"], ["sc-c2", "over"], ["sc-c3", "under"]].map(([c, l]) => h("span", null, h("i", { class: c }), l)))));
+  const root = h("div", { class: "sc" }, scopeLine, progress, notice, board, figsScope, figs);
   el.append(root);
 
   /* ---------------- state ---------------- */
@@ -147,10 +151,8 @@ export function mount(el, ctx) {
   };
   const availH = (st = store.get()) => dataHorizons(st) || targetHorizons(manifest, st.target);
   const scope = () => { const st = store.get(); return scopeOf(st, manifest, availH(st)); };
-  const colAvailable = (c, hs = availH()) => {
-    const m = /^h(-?\d+)$/.exec(c);
-    return !m || hs.includes(Number(m[1]));
-  };
+  const hasHorizonBlock = (cols) => cols.includes("horizons") || cols.some((c) => /^h-?\d+$/.test(c));
+  const colHorizons = (st = store.get()) => scoredHorizons(rows, availH(st));
   const setUi = (patch) => store.set((st) => ({ scores: { ...uiOf(st), ...patch } }));
 
   function request() {
@@ -265,13 +267,13 @@ export function mount(el, ctx) {
 
   const isCatMode = (st, s = shown) => !!s?.is_categorical || !!manifest.targetById.get(st?.target)?.is_categorical;
   const activeColsFor = (st, ui) => {
-    const hs = availH();
+    const hs = colHorizons(st);
     const cat = isCatMode(st);
     const base = cat
       ? (shown?.ordinal === false ? PMF_BASE_COLS.filter((c) => c !== "rps") : PMF_BASE_COLS)
       : BASE_COLS;
-    const opts = optionalColsFor(cat, hs);
-    return [...base, ...opts.filter((c) => ui.cols.includes(c) && colAvailable(c, hs))];
+    const baseOpts = (cat ? PMF_BASE_OPTIONAL : QUANT_BASE_OPTIONAL).filter((c) => ui.cols.includes(c));
+    return [...base, ...baseOpts, ...(hasHorizonBlock(ui.cols) ? hs.map((k) => `h${k}`) : [])];
   };
 
   function renderScope(st, sc) {
@@ -280,7 +282,11 @@ export function mount(el, ctx) {
     const baseMetricLabel = cat ? (shown?.ordinal === false ? "Relative Log loss" : "Relative RPS") : "Relative WIS";
     const metric = [baseMetricLabel, !cat && sc.scale === "log" && "log", sc.fair && "shared only", sc.rank === "selected" && "among selected"].filter(Boolean).join(" · ");
     fMetric.textContent = metric;
-    fMetric.className = ["sc-frag", def((!cat && sc.scale === "log") || sc.fair || sc.rank === "selected"), shown?.common_task_status === "empty_disjoint" && "is-warn"].filter(Boolean).join(" ");
+    fMetric.className = [
+      "sc-frag",
+      def((!cat && sc.scale === "log") || sc.fair || sc.rank === "selected"),
+      (shown?.common_task_status === "empty_disjoint" || shown?.common_task_status === "partial_subset") && "is-warn",
+    ].filter(Boolean).join(" ");
     wisGuide.hidden = cat;
     pmfGuide.hidden = !cat;
     const loc = manifest.locationById.get(st.location);
@@ -310,6 +316,20 @@ export function mount(el, ctx) {
     if (failed) {
       notice.hidden = false;
       notice.append(h("span", null, "Can't score this scope · "), h("button", { type: "button", class: "c-link", onclick: () => { respKey = null; request(); } }, "Retry"));
+    } else if (shown?.common_task_status === "partial_subset" && sc.fair) {
+      const st = store.get();
+      const incCount = shown.common_task_models?.length ?? 0;
+      const excluded = shown.common_task_excluded_models || [];
+      const totalCount = incCount + excluded.length;
+      const pool = [...st.sel.selected, sc.baseline];
+      const names = excluded.map((id) => manifest.label(id, pool));
+      const exText = names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ");
+      const countText = shown.common_tasks_count != null ? ` (${fmtCount(shown.common_tasks_count)} forecasts)` : "";
+      notice.hidden = false;
+      notice.append(
+        h("span", null, `Shared only: ${incCount} of ${totalCount} models overlap${countText} · excluded ${exText} · `),
+        h("button", { type: "button", class: "c-link", onclick: () => setScope(store, { fair: false }) }, "Score each on its own"),
+      );
     } else if (shown?.common_task_status === "empty_disjoint" && sc.fair) {
       notice.hidden = false;
       notice.append(h("span", null, "No shared forecasts · "), h("button", { type: "button", class: "c-link", onclick: () => setScope(store, { fair: false }) }, "Score each on its own"));
@@ -325,18 +345,19 @@ export function mount(el, ctx) {
     const cols = activeColsFor(st, ui);
     board.style.setProperty("--sc-grid", gridTemplate(cols));
     const keepFocus = document.activeElement?.closest?.(".sc-row")?.dataset.id;
+    const relScale = relScaleFor(order.ranked.map((r) => r.rel));
     const kids = [];
     if (!shown && !failed) {
       for (let i = 0; i < Math.max(2, st.sel.selected.length + 1); i++) kids.push(h("div", { class: "sc-row is-ghost", "aria-hidden": "true" }));
     } else {
-      for (const r of order.ranked) kids.push(...rowEls(r, cols, st, sc, ui));
+      for (const r of order.ranked) kids.push(...rowEls(r, cols, st, sc, ui, relScale));
       if (!st.sel.selected.length) kids.push(addModelsRow());
       if (order.unranked.length) {
         kids.push(h("div", { class: "sc-divider", role: "presentation" }));
-        for (const r of order.unranked) kids.push(...rowEls(r, cols, st, sc, ui));
+        for (const r of order.unranked) kids.push(...rowEls(r, cols, st, sc, ui, relScale));
       }
     }
-    kids.push(headerRow(cols, ui, sc));
+    kids.push(headerRow(cols, ui, sc, relScale));
     board.replaceChildren(...kids);
     if (keepFocus) board.querySelector(`.sc-row[data-id="${CSS.escape(keepFocus)}"]`)?.focus({ preventScroll: true });
   }
@@ -349,7 +370,7 @@ export function mount(el, ctx) {
     return h("div", { class: "sc-row is-add" }, h("span"), h("span", { class: "sc-name" }, b));
   }
 
-  function rowEls(r, cols, st, sc, ui) {
+  function rowEls(r, cols, st, sc, ui, relScale) {
     const rank = order.ranks.get(r.id);
     const small = r.active && r.n < SMALL;
     const row = h("div", {
@@ -377,7 +398,7 @@ export function mount(el, ctx) {
       if (warnsFor(r.id).length) glyphs.append(glyph("sc-g-warn", warnsFor(r.id).join(" · "), null, "!"));
     }
     row.append(h("span", { class: "sc-name", role: "cell" }, dot, name, glyphs));
-    for (const c of cols) row.append(cell(c, r, sc));
+    for (const c of cols) row.append(cell(c, r, sc, relScale));
     row.append(h("span", { role: "cell" }));
     tooltip(name, r.id === r.label ? r.id : `${r.id}`);
     row.addEventListener("pointerenter", () => setHover(r.id));
@@ -404,16 +425,15 @@ export function mount(el, ctx) {
     return (shown?.validation_warnings || []).filter((w) => w.includes(`'${id}'`));
   }
 
-  function cell(c, r, sc) {
+  function cell(c, r, sc, relScale) {
     const v = (text, cls = "") => h("span", { class: ["sc-num mono", cls], role: "cell" }, text);
     if (!r.active) return c === "rel" ? h("span", { class: "sc-rel", role: "cell" }, h("span", { class: "sc-relnum mono" }, DASH)) : v(DASH);
     switch (c) {
       case "rel": {
-        const lvl = relLevel(r.rel);
-        const pos = (x) => `${((Math.max(-1, Math.min(1, Math.log2(x))) + 1) / 2) * 100}%`;
+        const x = relScale.pos(r.rel), color = relScale.color(r.rel);
         return h("span", { class: "sc-rel", role: "cell" },
           h("span", { class: "sc-relnum mono" }, fmtRel(r.rel)),
-          r.rel != null ? h("span", { class: "sc-lolli", style: { "--x": pos(r.rel), "--c": lvl ? `var(--score-${lvl})` : null }, "aria-hidden": "true" }, h("i"), h("b")) : h("span", { class: "sc-lolli" }));
+          x != null ? h("span", { class: "sc-lolli", style: { "--x": x, "--zero": relScale.zeroPct, "--c": color }, "aria-hidden": "true" }, h("i"), h("b")) : h("span", { class: "sc-lolli" }));
       }
       case "wis": return v(fmtScore(r.wis));
       case "mae": return v(fmtScore(r.mae));
@@ -434,14 +454,14 @@ export function mount(el, ctx) {
       case "brier": return v(r.brier == null ? DASH : r.brier.toFixed(3));
       case "hitMode": return v(r.hitMode == null ? DASH : `${fmtPct(r.hitMode)}%`);
       default: {
-        const k = +c.slice(1), rel = r.baseline ? 1 : r.byH[k]?.rel ?? null, lvl = relLevel(rel);
-        return h("span", { class: "sc-num sc-cov-cell mono", role: "cell" }, fmtRel(rel), h("i", { class: "sc-mark", style: { "--c": lvl ? `var(--score-${lvl})` : null } }));
+        const k = +c.slice(1), rel = r.byH[k]?.rel ?? null, color = relMapColor(rel);
+        return h("span", { class: "sc-num sc-cov-cell mono", role: "cell" }, fmtRel(rel), h("i", { class: "sc-mark", style: { "--c": color } }));
       }
     }
   }
 
   /* the column titles: a footer that rides the bottom of the screen and rests under the last row */
-  function headerRow(cols, ui, sc) {
+  function headerRow(cols, ui, sc, relScale) {
     const st = store.get();
     const u = hUnit(st);
     const cat = isCatMode(st);
@@ -470,7 +490,8 @@ export function mount(el, ctx) {
       return b;
     };
     const relHead = h("span", { class: "sc-head-rel" }, head("rel", colLabel("rel")),
-      h("span", { class: "sc-axis-ticks mono", "aria-hidden": "true" }, h("i", { style: { "--x": "0%" } }, "0.5"), h("i", { style: { "--x": "50%" } }, "1"), h("i", { style: { "--x": "100%" } }, "2")));
+      h("span", { class: "sc-axis-ticks mono", "aria-hidden": "true" },
+        ...relScale.ticks.map((t) => h("i", { class: t.role === "sub" ? "is-sub" : null, style: { "--x": t.pos } }, t.label))));
     return h("div", { class: "sc-row sc-headrow", role: "row" },
       h("span"), head("name", "Model", "is-left"),
       ...cols.map((c) => (c === "rel" ? relHead : head(c, colLabel(c)))), plusBtn);
@@ -500,7 +521,23 @@ export function mount(el, ctx) {
     if (anatFig) anatFig.hidden = cat;
     if (hzFig) hzFig.hidden = !list.length || (cat && !hasHz);
     figs.hidden = !list.length || (cat && !hasHz);
+    figsScope.hidden = figs.hidden;
     if (figs.hidden) return;
+    if (!emphasisOnly) {
+      const sc = scope();
+      const placeTxt = sc.place === "current" ? `${fPlace.textContent} (chart place)` : fPlace.textContent;
+      const datesTxt = (!sc.weeks && !sc.phase && sc.seasons.length === 1)
+        ? `${fDates.textContent} (full season)`
+        : fDates.textContent;
+      const hzTxt = sc.horizons ? `${fHz.textContent} (Horizon shows all lead times)` : fHz.textContent;
+      figsScope.textContent = [
+        "Figures reflect Scores scope",
+        placeTxt,
+        datesTxt,
+        hzTxt,
+        sc.fair ? "shared tasks only" : null,
+      ].filter(Boolean).join(" · ");
+    }
     const emph = new Set([st.focus].filter(Boolean));
     const o = { emph, hover, onHover: (id) => setHover(id), onPick: (id) => openSheet(id) };
     const one = (svg, draw) => { if (!emphasisOnly || !emphasize(svg, emph, hover)) draw(); };
@@ -590,22 +627,30 @@ export function mount(el, ctx) {
     openMenu(a, { label: "Baseline", items: [{ header: "Baseline" }, ...cands.map(item), ...(sel.length ? [{ header: "Selected" }, ...sel.map(item)] : [])] });
   }
   function columnsMenu(a) {
-    const st = store.get(), ui = uiOf(st), hs = availH(), cat = isCatMode(st);
+    const st = store.get(), ui = uiOf(st), hs = colHorizons(st), cat = isCatMode(st);
     const u = hUnit(st);
-    const opts = optionalColsFor(cat, hs);
+    const baseOpts = cat ? PMF_BASE_OPTIONAL : QUANT_BASE_OPTIONAL;
     const relPrefix = cat ? (shown?.ordinal === false ? "Rel. Log · " : "Rel. RPS · ") : "Rel. WIS · ";
-    openMenu(a, {
-      label: "Columns",
-      items: opts.filter((c) => colAvailable(c, hs)).map((c) => {
-        const hm = /^h(-?\d+)$/.exec(c);
-        return {
-          label: hm ? `${relPrefix}${hm[1]} ${u}` : COLUMNS[c].tip.split(" · ")[0],
-          toggle: true,
-          checked: ui.cols.includes(c),
-          onSelect: () => { const cur = uiOf(store.get()).cols; setUi({ cols: cur.includes(c) ? cur.filter((x) => x !== c) : [...cur, c] }); },
-        };
-      }),
-    });
+    const items = baseOpts.map((c) => ({
+      label: COLUMNS[c].tip.split(" · ")[0],
+      toggle: true,
+      checked: ui.cols.includes(c),
+      onSelect: () => { const cur = uiOf(store.get()).cols; setUi({ cols: cur.includes(c) ? cur.filter((x) => x !== c) : [...cur, c] }); },
+    }));
+    if (hs.length) {
+      items.push({
+        label: `${relPrefix}${horizonsLabel(hs, hs, u)}`,
+        toggle: true,
+        checked: hasHorizonBlock(ui.cols),
+        onSelect: () => {
+          const cur = uiOf(store.get()).cols;
+          const on = hasHorizonBlock(cur);
+          const rest = cur.filter((x) => x !== "horizons" && !/^h-?\d+$/.test(x));
+          setUi({ cols: on ? rest : [...rest, "horizons"] });
+        },
+      });
+    }
+    openMenu(a, { label: "Columns", items });
   }
   function exportMenu(a) {
     openMenu(a, {
@@ -678,7 +723,17 @@ export function mount(el, ctx) {
       const st = store.get(), sc = scope();
       const label = (x) => manifest.label(x, [...st.sel.selected, sc.baseline, id]);
       const team = (x) => { const m = manifest.modelById.get(x); return m && m.team && m.team !== label(x) ? m.team : ""; };
-      const scopeText = [...root.querySelectorAll(".sc-frags .sc-frag")].map((b) => b.textContent.trim()).filter((t) => t && t !== "↓").join(" · ");
+      const placeTxt = sc.place === "current" ? `${fPlace.textContent} (chart place)` : fPlace.textContent;
+      const datesTxt = (!sc.weeks && !sc.phase && sc.seasons.length === 1)
+        ? `${fDates.textContent} (full season)`
+        : fDates.textContent;
+      const scopeText = `Scores scope · ${[
+        fMetric.textContent,
+        placeTxt,
+        datesTxt,
+        fHz.textContent,
+        fBase.textContent,
+      ].filter(Boolean).join(" · ")}`;
       const ranked = order.ranked.map((r) => r.id);
       const make = (resp, full) => {
         const rs = rowsFrom(resp, { ids: [id], baseline: sc.baseline, full, wins: null, pending: false, scale: sc.scale, label, team });

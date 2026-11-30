@@ -348,11 +348,28 @@ class PeakService:
         def tasks(mid: str, kind: str) -> Set[Tuple[str, str]]:
             return {k for k, s in per_model.get(mid, {}).items() if k[1] in final and s.get(kind)}
 
-        shared = {}
+        shared: Dict[str, Set[Tuple[str, str]]] = {}
+        shared_models: Dict[str, Set[str]] = {}
+        excluded_common: Set[str] = set()
         if common:
+            from viz.core.metrics import largest_common_subset
             for kind in ("timing", "size"):
-                sets = [tasks(m, kind) for m in per_model if tasks(m, kind)]
-                shared[kind] = set.intersection(*sets) if sets else set()
+                sets = {m: tasks(m, kind) for m in per_model if tasks(m, kind)}
+                if len(sets) >= 2:
+                    inc, common_keys = largest_common_subset(sets)
+                    if len(inc) >= 2 and common_keys:
+                        shared[kind] = common_keys
+                        shared_models[kind] = set(inc)
+                        excluded_common.update(m for m in sets if m not in shared_models[kind])
+                    else:
+                        shared[kind] = set()
+                        shared_models[kind] = set()
+                        excluded_common.update(sets.keys())
+                else:
+                    shared[kind] = sets[next(iter(sets))] if sets else set()
+                    shared_models[kind] = set(sets.keys())
+        if excluded_common:
+            res["common_excluded"] = sorted(excluded_common)
 
         for mid, summ in per_model.items():
             t_scores, s_scores = [], []
@@ -360,11 +377,11 @@ class PeakService:
                 obs = final.get(loc)
                 if obs is None:
                     continue
-                if s.get("timing") and (not common or (ref, loc) in shared["timing"]):
+                if s.get("timing") and (not common or (mid in shared_models["timing"] and (ref, loc) in shared["timing"])):
                     sc = score_timing(s["timing"], obs["dates"])
                     if sc:
                         t_scores.append(sc)
-                if s.get("size") and (not common or (ref, loc) in shared["size"]):
+                if s.get("size") and (not common or (mid in shared_models["size"] and (ref, loc) in shared["size"])):
                     sc = score_size(s["size"], obs["value"])
                     if sc:
                         sc["wis_pct"] = sc["wis"] / obs["value"] * 100.0 if obs["value"] > 0 else None

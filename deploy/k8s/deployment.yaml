@@ -30,9 +30,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: viz
-          # For production releases, prefer pinning an immutable image digest (@sha256:...).
-          image: ghcr.io/nikhillebaka/viz:latest
-          imagePullPolicy: Always
+          # Track semantic version releases (e.g., 1.0.0) for cluster image updaters, or pin an immutable digest (@sha256:...).
+          image: ghcr.io/nikhillebaka/viz:1.0.0
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 8501

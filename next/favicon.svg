@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    .bg { fill: #0b0b0b; }
+    .outer { fill: #19323c; }
+    .inner { fill: #24564b; }
+    .ray { fill: #83e5bc; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #f0f1f4; }
+      .outer { fill: #d0e8f4; }
+      .inner { fill: #ade3d0; }
+      .ray { fill: #05ac7d; }
+    }
+  </style>
+  <rect class="bg" width="32" height="32" rx="7"/>
+  <path class="outer" d="M 5 22 L 26.5 6.5 L 26.5 24.5 Z"/>
+  <path class="inner" d="M 5 22 L 26.5 11.5 L 26.5 20.5 Z"/>
+  <path class="ray" d="M 5 22 L 26.5 14.5 L 26.5 17.0 Z"/>
+</svg>

@@ -18,7 +18,8 @@ test("tile map: arrows move to the nearest tile that way, within 45°", () => {
   assert.equal(go("TX", "up"), "OK");
   assert.equal(go("AK", "down"), "WA");
   assert.equal(go("ME", "down"), "NH");
-  assert.equal(go("MA", "right"), null);
+  assert.equal(go("MA", "right"), "RI");
+  assert.equal(go("RI", "right"), null);
   assert.equal(go("HI", "down"), null);
   assert.equal(go("PR", "left"), "FL");
   assert.equal(go("NY", "up"), "VT");

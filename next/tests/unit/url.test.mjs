@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { indexManifest } from "../../lib/api.js";
-import { parseUrl, writeUrl, defaults, defaultDate, nearestRound } from "../../features/url.js";
+import { parseUrl, writeUrl, defaults, defaultDate, nearestRound, compressSearch, expandSearch, COMPRESS_MIN_LEN } from "../../features/url.js";
 import { create, fromLists, chart, unchart, chartedBySlot } from "../../features/selection.js";
 
 const manifest = indexManifest({
@@ -182,4 +182,109 @@ test("defaults and defaultDate adapt to geo.default_location and calendar.active
   assert.equal(d.location, "DE");
   assert.equal(d.date, "2025-07-02", "year-round hub selects July round instead of jumping out of summer");
   assert.deepEqual(parseUrl("?hz=0,1,8,16", eu).scope.horizons, [0, 1, 8, 16]);
+});
+
+test("model-set shorthand compacts common selections cleanly while preserving slots", () => {
+  const bigModels = [
+    { id: "FluSight-baseline", abbr: "baseline" },
+    ...Array.from({ length: 5 }, (_, i) => ({ id: `team-desig-${i}`, abbr: `d${i}`, designated: true, source: "repo" })),
+    ...Array.from({ length: 4 }, (_, i) => ({ id: `team-repo-${i}`, abbr: `r${i}`, designated: false, source: "repo" })),
+    ...Array.from({ length: 5 }, (_, i) => ({ id: `local-run-${i}`, abbr: `l${i}`, source: i === 4 ? "synthetic" : "local" })),
+    ...Array.from({ length: 5 }, (_, i) => ({ id: `flusight:ext-${i}`, abbr: `e${i}`, source: "hub", hub: "flusight" })),
+  ];
+  const bigMan = indexManifest({
+    ...manifest,
+    workspace_hubs: [{ id: "flusight", label: "FluSight" }],
+    models: bigModels,
+  });
+  const dBig = defaults(bigMan);
+  const sOf = (sel) => ({ ...dBig, sel });
+
+  // Exact sets: *, @designated, @local, @repo, @hub:flusight
+  const allIds = bigModels.filter((m) => m.id !== "FluSight-baseline").map((m) => m.id);
+  const allUrl = writeUrl(sOf(create({ selected: allIds })), bigMan);
+  assert.equal(allUrl, "?models=*");
+  assert.deepEqual(parseUrl(allUrl, bigMan).sel.selected, allIds);
+
+  const desigIds = bigModels.filter((m) => m.designated).map((m) => m.id);
+  const desigUrl = writeUrl(sOf(create({ selected: desigIds })), bigMan);
+  assert.equal(desigUrl, "?models=%40designated");
+  assert.deepEqual(parseUrl(desigUrl, bigMan).sel.selected, desigIds);
+
+  const localIds = bigModels.filter((m) => m.source === "local" || m.source === "synthetic").map((m) => m.id);
+  const localUrl = writeUrl(sOf(create({ selected: localIds })), bigMan);
+  assert.equal(localUrl, "?models=%40local");
+  assert.deepEqual(parseUrl(localUrl, bigMan).sel.selected, localIds);
+
+  const repoIds = bigModels.filter((m) => m.source === "repo").map((m) => m.id);
+  const repoUrl = writeUrl(sOf(create({ selected: repoIds })), bigMan);
+  assert.equal(repoUrl, "?models=%40repo");
+  assert.deepEqual(parseUrl(repoUrl, bigMan).sel.selected, repoIds);
+
+  const hubIds = bigModels.filter((m) => m.source === "hub").map((m) => m.id);
+  const hubUrl = writeUrl(sOf(create({ selected: hubIds })), bigMan);
+  assert.equal(hubUrl, "?models=%40hub%3Aflusight");
+  assert.deepEqual(parseUrl(hubUrl, bigMan).sel.selected, hubIds);
+
+  // Delta/complement encoding (*,-m1,-m2) + non-default charted slot order preserved
+  const exceptTwo = allIds.filter((id) => id !== "team-desig-0" && id !== "local-run-1");
+  const customSel = fromLists({ selected: exceptTwo, charted: ["flusight:ext-4", null, "local-run-0", "team-desig-2", "flusight:ext-1"] });
+  const deltaUrl = writeUrl(sOf(customSel), bigMan);
+  assert.match(deltaUrl, /models=\*,-team-desig-0,-local-run-1/);
+  assert.match(deltaUrl, /chart=flusight%3Aext-4,,local-run-0,team-desig-2,flusight%3Aext-1/);
+  const back = parseUrl(deltaUrl, bigMan);
+  assert.deepEqual(new Set(back.sel.selected), new Set(exceptTwo));
+  assert.deepEqual(chartedBySlot(back.sel), chartedBySlot(customSel));
+
+  // Graceful handling of unknown tokens + literal ID matching even if ID starts with '-'
+  assert.deepEqual(parseUrl("?models=team-desig-0,missing-model,*,-local-run-0,bogus", bigMan).sel.selected.includes("local-run-0"), false);
+});
+
+test("compressSearch / expandSearch losslessly compact long queries and keep hub + unknown params in plaintext", async () => {
+  const models = [
+    { id: "FluSight-baseline", abbr: "baseline" },
+    ...Array.from({ length: 30 }, (_, i) => ({ id: `long-modeling-team-model-variant-${String(i).padStart(2, "0")}`, abbr: `m${i}` })),
+  ];
+  const m = indexManifest({
+    ...manifest,
+    hub_id: "flusight",
+    workspace_hubs: [{ id: "flusight", label: "FluSight" }, { id: "covid", label: "COVID" }],
+    models,
+  });
+  const d = defaults(m);
+  // Pick 25 non-contiguous models so shorthand won't trivially collapse it below 200 chars, plus scope & heatmap
+  const subset = models.slice(1).filter((_, i) => i % 2 === 0 || i < 12).slice(0, 22).map((x) => x.id);
+  const sel = fromLists({ selected: subset, charted: [subset[10], subset[3], null, subset[0], subset[19]] });
+  const st = {
+    ...d,
+    hub: "covid",
+    sel,
+    scope: { seasons: ["2024-2025", "2025-2026"], weeks: [4, 18], phase: "peak", fair: true, rank: "selected", scale: "log" },
+    views: { heatmap: { rows: "model", cols: "date", metric: "wis", sort: "score", scale: "row", horizon: 2, model: "truth" } },
+  };
+  const plain = writeUrl(st, m, "?utm=paper1");
+  assert.ok(plain.length > COMPRESS_MIN_LEN, `expected plain query > ${COMPRESS_MIN_LEN}, got ${plain.length}`);
+
+  const compact = await compressSearch(plain, m);
+  assert.ok(compact.length < plain.length * 0.7, `expected significant shrink: ${compact.length} vs ${plain.length}`);
+  const cq = new URLSearchParams(compact);
+  assert.equal(cq.get("hub"), "covid", "hub stays plaintext for synchronous boot");
+  assert.equal(cq.get("utm"), "paper1", "unknown third-party param stays plaintext");
+  assert.ok(cq.has("z"), "owned state compacted into z=");
+
+  const expanded = await expandSearch(compact);
+  const back = parseUrl(expanded, m);
+  assert.equal(back.hub, "covid");
+  assert.deepEqual(back.sel.selected, sel.selected);
+  assert.deepEqual(chartedBySlot(back.sel), chartedBySlot(sel));
+  assert.deepEqual(back.scope, st.scope);
+  assert.deepEqual(back.views.heatmap, st.views.heatmap);
+  assert.equal(new URLSearchParams(expanded).get("utm"), "paper1");
+
+  // Short queries stay untouched and human-readable
+  assert.equal(await compressSearch("?loc=25&sc=log", m), "?loc=25&sc=log");
+
+  // Corrupt z= falls back gracefully without throwing, keeping plaintext outer params
+  const corrupt = await expandSearch("?hub=covid&z=!!!not_valid_base64!!!&utm=1");
+  assert.equal(corrupt, "?hub=covid&utm=1");
 });

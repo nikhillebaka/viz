@@ -576,7 +576,7 @@ export function mountPmfView(host, ctx) {
                 },
               },
               h("td", null, h("span", { class: "v-name", "data-model-sheet": id, title: `${lbl} · details`, style: dc ? { "--c": dc } : null }, h("i"), lbl)),
-              h("td", { class: "num" }, id === baseId ? "1.00" : (typeof r.relative_wis === "number" ? r.relative_wis.toFixed(2) : "–")),
+              h("td", { class: "num" }, id === baseId ? "1.000" : (typeof r.relative_wis === "number" ? r.relative_wis.toFixed(3) : "–")),
               ordinal ? h("td", { class: "num" }, typeof r.rps === "number" ? r.rps.toFixed(3) : "–") : null,
               h("td", { class: "num" }, typeof r.log_score === "number" ? r.log_score.toFixed(2) : "–"),
               h("td", { class: "num" }, typeof r.brier === "number" ? r.brier.toFixed(3) : "–"),

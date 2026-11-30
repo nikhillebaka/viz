@@ -7,7 +7,7 @@ import { tooltip } from "../../ui/floating.js";
 import { TILES, COLUMNS } from "../../features/LocationPicker.js";
 import { classifyHubGeo } from "../../geo/picker_geo.js";
 import { EU_GRID_PROPORTIONED, EU_TILES_PROPORTIONED, EU_TILES_PROPORTIONED_UK_SPLIT } from "../../geo/eu_tiles.js";
-import { LEVELS, fmtScore, fmtRel, relLevel, modelLocationsQuery } from "./model.js";
+import { LEVELS, fmtScore, fmtRel, relScaleFor, modelLocationsQuery } from "./model.js";
 import { loadDetails, loadPlaces } from "./data.js";
 import { targetHorizons } from "../scope.js";
 import { s } from "./figures.js";
@@ -27,21 +27,42 @@ const fmtIso = (iso) => MON.format(Date.parse(`${iso}T00:00:00Z`));
 export function detail(row, base, { ctx, scope, baseline, goTo }) {
   const { manifest, store } = ctx;
   const el = h("div", { class: "sc-detail", role: "region", "aria-label": `${row.label} detail` });
-  const block = (title, ...kids) => h("div", { class: "sc-block" }, h("div", { class: "sc-block-title" }, title), ...kids);
+  const block = (title, ...kids) => h("div", { class: "sc-block" }, h("div", { class: "sc-block-title" }, ...(Array.isArray(title) ? title : [title])), ...kids);
 
-  // anatomy by horizon: spread, over, under as one thin bar per horizon
+  // anatomy by horizon: spread, over, under as one thin bar per horizon, toggleable between raw WIS and 100% share
   const hs = Object.keys(row.byH || {}).map(Number).filter((k) => Number.isFinite(k) && row.byH[k]?.wis != null).sort((a, b) => a - b);
   const tot = (c) => (c.spread || 0) + (c.over || 0) + (c.under || 0);
   const max = Math.max(1e-9, ...hs.map((k) => tot(row.byH[k].comp)));
   const tMeta = manifest.targetById.get(store.get().target);
-  const anatomy = h("div", { class: "sc-anat" }, hs.length ? hs.map((k) => {
-    const c = row.byH[k].comp, t = tot(c);
-    return h("div", { class: "sc-anat-row" },
-      h("span", { class: "sc-anat-h mono" }, horizonText(k, tMeta, { short: true })),
-      h("span", { class: "sc-anat-bar", style: { "--w": `${(t / max) * 100}%` } },
-        ...[["spread", "sc-c1"], ["over", "sc-c2"], ["under", "sc-c3"]].map(([key, cls]) => h("i", { class: cls, style: { flexGrow: String(t ? (c[key] || 0) / t : 0) } }))),
-      h("span", { class: "sc-anat-v mono" }, fmtScore(t)));
-  }) : h("span", { class: "sc-quiet" }, "–"));
+  let share = false;
+  const anatomy = h("div", { class: "sc-anat" });
+  const shareBtn = h("button", {
+    type: "button",
+    class: "sc-fig-toggle",
+    "aria-pressed": "false",
+    onclick: () => { share = !share; renderAnatomy(); },
+  }, "WIS");
+  tooltip(shareBtn, "Switch between raw WIS and component share");
+  const renderAnatomy = () => {
+    shareBtn.textContent = share ? "Share" : "WIS";
+    shareBtn.setAttribute("aria-pressed", String(share));
+    if (!hs.length) {
+      anatomy.replaceChildren(h("span", { class: "sc-quiet" }, "–"));
+      return;
+    }
+    anatomy.replaceChildren(...hs.map((k) => {
+      const c = row.byH[k].comp, t = tot(c);
+      const pct = (part) => (t > 0 ? Math.round(((part || 0) / t) * 100) : 0);
+      const rEl = h("div", { class: "sc-anat-row" },
+        h("span", { class: "sc-anat-h mono" }, horizonText(k, tMeta, { short: true })),
+        h("span", { class: "sc-anat-bar", style: { "--w": `${t > 0 ? (share ? 100 : (t / max) * 100) : 0}%` } },
+          ...[["spread", "sc-c1"], ["over", "sc-c2"], ["under", "sc-c3"]].map(([keyName, cls]) => h("i", { class: cls, style: { flexGrow: String(t ? (c[keyName] || 0) / t : 0) } }))),
+        h("span", { class: "sc-anat-v mono" }, fmtScore(t)));
+      tooltip(rEl, `${horizonText(k, tMeta, { short: true })} · WIS ${fmtScore(t)} · spread ${pct(c.spread)}% · over ${pct(c.over)}% · under ${pct(c.under)}%`);
+      return rEl;
+    }));
+  };
+  renderAnatomy();
   const key = h("div", { class: "sc-key" }, ...[["sc-c1", "spread"], ["sc-c2", "over"], ["sc-c3", "under"]].map(([c, l]) => h("span", null, h("i", { class: c }), l)));
 
   // coverage: empirical vs nominal at every level, the baseline in grey
@@ -61,14 +82,32 @@ export function detail(row, base, { ctx, scope, baseline, goTo }) {
     class: ["sc-tiles", tileClass],
     style: gridCols ? { "--cols": String(gridCols) } : undefined,
   });
+  const mapKey = (!row.baseline && scope.seasons.length) ? h("div", { class: "sc-map-key" }) : null;
+  const mapKeyTip = mapKey ? tooltip(mapKey, "") : null;
+  function renderMapKey(scale) {
+    if (!mapKey) return;
+    mapKey.replaceChildren(
+      h("span", { class: "sc-map-end" }, "better"),
+      h("div", { class: "sc-map-scale" },
+        h("span", { class: ["sc-map-ramp", scale.expanded && "is-expanded"], "aria-hidden": "true" },
+          ...scale.ticks
+            .filter((t) => t.role === "sub" || t.role === "base")
+            .map((t) => h("i", { class: ["sc-map-tick", t.role === "base" ? "is-base" : "is-sub"], style: { left: t.pos } }))),
+        h("div", { class: "sc-map-ticks mono", "aria-hidden": "true" },
+          ...scale.ticks.map((t) => h("span", { style: { left: t.pos } }, t.label)))),
+      h("span", { class: "sc-map-end" }, "worse"),
+    );
+    mapKeyTip?.set(`Relative WIS vs baseline · < 1 better (down to ${scale.min}), 1 = baseline, > 1 worse`);
+  }
+  renderMapKey(relScaleFor([]));
   const subs = h("div", { class: "sc-subs" });
   const facts = h("div", { class: "sc-facts" });
 
   el.append(
-    block("Anatomy", anatomy, key),
-    block("Coverage", h("div", { class: "sc-cov-wrap" }, cov)),
-    block("Locations", tiles),
-    h("div", { class: "sc-block sc-wide" }, h("div", { class: "sc-block-title" }, "Submissions"), subs),
+    block(["Anatomy", ...(hs.length ? [h("span", { class: "sc-sep", "aria-hidden": "true" }, "·"), shareBtn] : []), h("span", { class: "sc-block-sub" }, scope.horizons ? "all horizons" : "by horizon")], anatomy, key),
+    block(["Coverage", h("span", { class: "sc-block-sub" }, "empirical vs nominal")], h("div", { class: "sc-cov-wrap" }, cov)),
+    block(["Locations", h("span", { class: "sc-block-sub" }, "Rel. WIS · all places")], tiles, ...(mapKey ? [mapKey] : [])),
+    h("div", { class: "sc-block sc-wide" }, h("div", { class: "sc-block-title" }, "Submissions", h("span", { class: "sc-block-sub" }, scope.weeks || scope.phase ? "full season" : "in season")), subs),
     h("div", { class: "sc-block sc-wide" }, facts),
   );
 
@@ -85,13 +124,21 @@ export function detail(row, base, { ctx, scope, baseline, goTo }) {
     });
     tiles.append(h("span", { class: "sc-quiet" }, "Loading"));
     loadPlaces(query).then(({ locations }) => {
-      tiles.replaceChildren(...tileItems.map((it) => {
-        const { loc, key: k, label } = it;
+      const resolved = tileItems.map((it) => {
+        const { loc, key: k } = it;
         const entry = loc ? (locations.get(loc.id) ?? locations.get(loc.abbr) ?? locations.get(k)) : null;
-        const rel = entry ? (isLog ? entry.rel_wis_log : entry.rel_wis) : null;
-        const wis = entry ? (isLog ? entry.wis_log : entry.wis) : null;
-        const n = entry?.n ?? null;
-        const lvl = relLevel(rel);
+        return {
+          it,
+          rel: entry ? (isLog ? entry.rel_wis_log : entry.rel_wis) : null,
+          wis: entry ? (isLog ? entry.wis_log : entry.wis) : null,
+          n: entry?.n ?? null,
+        };
+      });
+      const scale = relScaleFor(resolved.map((x) => x.rel));
+      renderMapKey(scale);
+      tiles.replaceChildren(...resolved.map(({ it, rel, wis, n }) => {
+        const { loc, label } = it;
+        const color = scale.color(rel);
         const gridStyle = it.col != null
           ? {
             gridColumn: it.w > 1 ? `${it.col} / span ${it.w}` : String(it.col),
@@ -99,8 +146,8 @@ export function detail(row, base, { ctx, scope, baseline, goTo }) {
           }
           : {};
         const t = h("button", {
-          type: "button", class: ["sc-tile", lvl == null && "is-empty"], disabled: !loc || null,
-          style: { ...gridStyle, "--c": lvl ? `var(--score-${lvl})` : null },
+          type: "button", class: ["sc-tile", !color && "is-empty"], disabled: !loc || null,
+          style: { ...gridStyle, "--c": color },
           "aria-label": label, onclick: () => loc && goTo({ location: loc.id }),
         });
         const tip = rel == null && wis == null
@@ -115,7 +162,7 @@ export function detail(row, base, { ctx, scope, baseline, goTo }) {
         return t;
       }));
     }, () => tiles.replaceChildren(h("span", { class: "sc-quiet" }, "Can't load locations")));
-  } else tiles.append(h("span", { class: "sc-quiet" }, row.baseline ? "Baseline · 1.00 everywhere" : "–"));
+  } else tiles.append(h("span", { class: "sc-quiet" }, row.baseline ? "Baseline · 1.000 everywhere" : "–"));
 
   loadDetails(row.id).then((d) => {
     renderSubs(subs, d, scope, manifest, goTo);

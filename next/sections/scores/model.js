@@ -104,7 +104,8 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
   const rankMetric = resp?.rank_metric || (ordinal ? "rps" : "log_score");
   const log = scale === "log";
   const eff = resp?.baseline_model || baseline;
-  const base = allH.get(full?.baseline_model || eff) || allH.get(baseline);
+  const effBaseId = full?.baseline_model || eff;
+  const base = allH.get(effBaseId) || allH.get(baseline);
   const wisKey = log ? "wis_log" : "wis";
   const hValKey = isCat ? rankMetric : wisKey;
   const hSet = new Set(HORIZONS);
@@ -127,6 +128,7 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
       : !!(r && r.has_data_in_scope && num(r.wis) != null && r.count > 0);
     const byH = {};
     const rh = allH.get(id);
+    const isEffBase = id === effBaseId;
     for (const h of hs) {
       const b = rh?.by_horizon?.[h];
       const w = num(b?.[hValKey]);
@@ -137,7 +139,7 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
         brier: num(b.brier),
         hitMode: num(b.hit_mode),
         n: num(b.count) || 0,
-        rel: w != null && baseH[h] ? w / baseH[h] : null,
+        rel: isEffBase ? ((num(b.count) || 0) > 0 && w != null ? 1 : null) : (w != null && baseH[h] ? w / baseH[h] : null),
         comp: { spread: num(b.sharpness_component), over: num(b.overprediction_penalty), under: num(b.underprediction_penalty) },
         cal: calOf(b.calibration),
       } : null;
@@ -179,6 +181,21 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
     if (row.n === 0) row.active = false;
     return row;
   });
+}
+
+/**
+ * Horizons in `availableHorizons` where at least one active row has a baseline-comparable `byH[h].rel`.
+ * Falls back to `availableHorizons` when none do (e.g. while loading or when a hub has no baseline).
+ * @param {object[]} rows from rowsFrom
+ * @param {number[]} [availableHorizons=HORIZONS]
+ * @returns {number[]}
+ */
+export function scoredHorizons(rows, availableHorizons = HORIZONS) {
+  const hs = availableHorizons?.length ? [...availableHorizons] : [...HORIZONS];
+  const active = (rows || []).filter((r) => r.active);
+  if (!active.length) return hs;
+  const present = hs.filter((h) => active.some((r) => r.byH?.[h]?.rel != null));
+  return present.length ? present : hs;
 }
 
 /* ------------------------------------------------------------------ sorting and ranks */
@@ -270,6 +287,94 @@ export function relLevel(rel) {
   return 5 + Math.round(t * 4);
 }
 
+const REL_MAP_STOPS = Object.freeze([
+  [-2, "var(--score-cool-2)"],
+  [-1.5, "var(--score-cool-1)"],
+  [-1, "var(--score-1)"],
+  [-0.75, "var(--score-2)"],
+  [-0.5, "var(--score-3)"],
+  [-0.25, "var(--score-4)"],
+  [0, "var(--score-5)"],
+  [0.25, "var(--score-6)"],
+  [0.5, "var(--score-7)"],
+  [0.75, "var(--score-8)"],
+  [1, "var(--score-9)"],
+]);
+
+/**
+ * Continuous CSS color for a location's Relative WIS in log2 space, expressed via theme tokens and
+ * `color-mix()` so theme changes apply without recomputation.
+ * @param {number | null} rel
+ * @param {{ expanded?: boolean }} [opts] when false, clamps to [0.5, 2]; when true, extends down to 0.25
+ * @returns {string | null}
+ */
+export function relMapColor(rel, { expanded = true } = {}) {
+  if (!(rel > 0) || !Number.isFinite(rel)) return null;
+  const stops = expanded ? REL_MAP_STOPS : REL_MAP_STOPS.slice(2);
+  const x = Math.log2(rel);
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (x <= first[0]) return first[1];
+  if (x >= last[0]) return last[1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const [x0, c0] = stops[i];
+    const [x1, c1] = stops[i + 1];
+    if (x <= x1) {
+      const pct = Math.round(((x - x0) / (x1 - x0)) * 100);
+      if (pct <= 0) return c0;
+      if (pct >= 100) return c1;
+      return `color-mix(in srgb, ${c1} ${pct}%, ${c0})`;
+    }
+  }
+  return last[1];
+}
+
+/**
+ * Shared adaptive log2 scale for Relative WIS across a column or tile map: [0.5, 2] by default,
+ * expanding cleanly to [0.25, 2] whenever any finite positive value falls below 0.5.
+ * @param {Iterable<number | null | undefined>} values
+ */
+export function relScaleFor(values) {
+  let expanded = false;
+  if (values) {
+    for (const v of values) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0 && v < 0.5) {
+        expanded = true;
+        break;
+      }
+    }
+  }
+  const minLog = expanded ? -2 : -1;
+  const maxLog = 1;
+  const span = maxLog - minLog;
+  const pct = (logVal) => `${Number((((Math.max(minLog, Math.min(maxLog, logVal)) - minLog) / span) * 100).toFixed(4))}%`;
+  const tickDefs = expanded
+    ? [[0.25, "end"], [0.5, "sub"], [1, "base"], [2, "end"]]
+    : [[0.5, "end"], [1, "base"], [2, "end"]];
+  const ticks = Object.freeze(tickDefs.map(([value, role]) => Object.freeze({
+    value,
+    label: String(value),
+    pos: pct(Math.log2(value)),
+    role,
+  })));
+  return Object.freeze({
+    expanded,
+    min: expanded ? 0.25 : 0.5,
+    max: 2,
+    minLog,
+    maxLog,
+    zeroPct: pct(0),
+    ticks,
+    pos(rel) {
+      if (!(rel > 0) || !Number.isFinite(rel)) return null;
+      return pct(Math.log2(rel));
+    },
+    color(rel) {
+      return relMapColor(rel, { expanded });
+    },
+  });
+}
+
 /**
  * The --score step for a coverage against its target: on target 5; intervals too narrow (under) warm,
  * 6..9; too wide (over) cool, 4..1. One step per 5 percentage points, the first after 2.5.
@@ -296,7 +401,7 @@ export function fmtScore(v) {
   if (a === 0) return "0";
   return String(Number(v.toPrecision(3)));
 }
-export const fmtRel = (v) => (v == null || !Number.isFinite(v) ? DASH : v.toFixed(2));
+export const fmtRel = (v) => (v == null || !Number.isFinite(v) ? DASH : v.toFixed(3));
 export const fmtPct = (v) => (v == null || !Number.isFinite(v) ? DASH : F0.format(v));
 export const fmtCount = (v) => (v == null || !Number.isFinite(v) ? DASH : F0.format(v));
 export const fmtDelta = (v) => (v == null || !Number.isFinite(v) ? DASH : `${v > 0 ? "+" : v < 0 ? "−" : ""}${F0.format(Math.abs(v))}%`);
@@ -355,14 +460,16 @@ export function exportRows(resp, { order, ranks, scope, target, scopeLabel, sour
   const log = scope.scale === "log";
   const allH = full ? new Map((full.rankings || []).map((r) => [r.model_id, r])) : byId;
   const r2 = (v, d) => (typeof v === "number" && Number.isFinite(v) ? +v.toFixed(d) : null);
-  const extraHorizons = [...new Set(
+  const presentHorizons = [...new Set(
     [...allH.values()].flatMap((row) => Object.keys(row?.by_horizon || {}).map(Number)),
-  )].filter((h) => Number.isInteger(h) && (h < 0 || h > 3)).sort((a, b) => a - b);
+  )].filter(Number.isInteger).sort((a, b) => a - b);
+  const csvHorizons = presentHorizons.length ? presentHorizons : [0, 1, 2, 3];
+  const quantHKey = { 0: "h0_wis_nowcast", 1: "h1_wis_1wk", 2: "h2_wis_2wk", 3: "h3_wis_3wk" };
   return order.map((id) => {
     const r = byId.get(id) || {};
     if (isCat) {
       const bhCat = (h) => r2(allH.get(id)?.by_horizon?.[h]?.[rankMetric], 3);
-      const extraCat = Object.fromEntries(extraHorizons.map((h) => [`h${h}_score`, bhCat(h)]));
+      const horizonCols = Object.fromEntries(csvHorizons.map((h) => [`h${h}_score`, bhCat(h)]));
       return {
         rank: ranks.get(id) ?? null, model_id: id, model_type: sourceOf(id),
         tasks_evaluated: r.count ?? 0,
@@ -373,8 +480,7 @@ export function exportRows(resp, { order, ranks, scope, target, scopeLabel, sour
         mode_hit_pct: r2(r.hit_mode, 1),
         pct_diff_vs_baseline: r2(r.pct_diff_vs_baseline, 1),
         baseline_model: resp?.baseline_model ?? scope.baseline,
-        h0_score: bhCat(0), h1_score: bhCat(1), h2_score: bhCat(2), h3_score: bhCat(3),
-        ...extraCat,
+        ...horizonCols,
         target, evaluation_location: scope.location, evaluation_scope: scopeLabel,
         seasons: scope.seasons.join(","), weeks: scope.weeks ? scope.weeks.join("-") : "", phase: scope.phase || "",
         horizons: scope.horizons ? scope.horizons.join(",") : "", rank_among: scope.rank,
@@ -382,7 +488,7 @@ export function exportRows(resp, { order, ranks, scope, target, scopeLabel, sour
       };
     }
     const bh = (h) => r2(allH.get(id)?.by_horizon?.[h]?.wis, 2);
-    const extraWis = Object.fromEntries(extraHorizons.map((h) => [`h${h}_wis`, bh(h)]));
+    const horizonCols = Object.fromEntries(csvHorizons.map((h) => [quantHKey[h] || `h${h}_wis`, bh(h)]));
     const w = winsById.get(id) || {};
     return {
       rank: ranks.get(id) ?? null, model_id: id, model_type: sourceOf(id), quantiles: r.quantile_count ?? null,
@@ -392,8 +498,7 @@ export function exportRows(resp, { order, ranks, scope, target, scopeLabel, sour
       pct_diff_vs_baseline: r2(r.pct_diff_vs_baseline, 1), wis_per_100k: r2(r.wis_per_100k, 2),
       baseline_model: resp?.baseline_model ?? scope.baseline, mae: r2(r.mae, 2),
       coverage_95_pct: r2(r.cov95, 1), coverage_50_pct: r2(r.cov50, 1), sharpness: r2(r.sharpness, 1),
-      h0_wis_nowcast: bh(0), h1_wis_1wk: bh(1), h2_wis_2wk: bh(2), h3_wis_3wk: bh(3),
-      ...extraWis,
+      ...horizonCols,
       target, evaluation_location: scope.location, evaluation_scope: scopeLabel,
       seasons: scope.seasons.join(","), weeks: scope.weeks ? scope.weeks.join("-") : "", phase: scope.phase || "",
       horizons: scope.horizons ? scope.horizons.join(",") : "", rank_among: scope.rank, scale: scope.scale,

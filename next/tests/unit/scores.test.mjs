@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { scopeOf, seasonWeekEnd, seasonWeekOf } from "../../sections/scope.js";
-import { metricsRequest, modelLocationsQuery, rowsFrom, sortRows, exportRows, relLevel, coverageLevel, delimited, datesLabel, horizonsLabel, cliCommand } from "../../sections/scores/model.js";
+import { metricsRequest, modelLocationsQuery, rowsFrom, sortRows, exportRows, fmtRel, relLevel, relMapColor, relScaleFor, coverageLevel, delimited, datesLabel, horizonsLabel, scoredHorizons, cliCommand } from "../../sections/scores/model.js";
 import { parseUrl, writeUrl } from "../../features/url.js";
 
 const iso = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -134,6 +134,48 @@ test("score colors", () => {
   assert.equal(coverageLevel(95, 95), 5);
   assert.equal(coverageLevel(80, 95), 8, "too narrow is warm");
   assert.equal(coverageLevel(99, 95), 4, "too wide is cool");
+
+  assert.equal(relMapColor(null), null);
+  assert.equal(relMapColor(0), null);
+  assert.equal(relMapColor(-0.5), null);
+  assert.equal(relMapColor(0.25), "var(--score-cool-2)");
+  assert.equal(relMapColor(0.1), "var(--score-cool-2)");
+  assert.equal(relMapColor(0.5), "var(--score-1)");
+  assert.equal(relMapColor(1), "var(--score-5)");
+  assert.equal(relMapColor(2), "var(--score-9)");
+  assert.equal(relMapColor(4), "var(--score-9)");
+  const subHalf = [0.3, 0.4, 0.48, 0.5, 0.54].map((x) => relMapColor(x));
+  assert.equal(new Set(subHalf).size, 5, "distinct colors across 0.30..0.54");
+  assert.match(subHalf[0], /^color-mix\(in srgb, var\(--score-cool-1\) \d+%, var\(--score-cool-2\)\)$/);
+  assert.match(subHalf[1], /^color-mix\(in srgb, var\(--score-1\) \d+%, var\(--score-cool-1\)\)$/);
+  assert.match(subHalf[2], /^color-mix\(in srgb, var\(--score-1\) \d+%, var\(--score-cool-1\)\)$/);
+  assert.match(subHalf[4], /^color-mix\(in srgb, var\(--score-2\) \d+%, var\(--score-1\)\)$/);
+
+  assert.equal(fmtRel(1), "1.000");
+  assert.equal(fmtRel(0.5834), "0.583");
+  assert.equal(fmtRel(null), "–");
+
+  const std = relScaleFor([0.5, 0.75, 1.0, 1.5]);
+  assert.equal(std.expanded, false);
+  assert.equal(std.zeroPct, "50%");
+  assert.deepEqual(std.ticks.map((t) => t.label), ["0.5", "1", "2"]);
+  assert.equal(std.pos(0.5), "0%");
+  assert.equal(std.pos(1), "50%");
+  assert.equal(std.pos(2), "100%");
+  assert.equal(std.color(0.4), "var(--score-1)");
+
+  const exp = relScaleFor([0.48, 0.75, 1.0]);
+  assert.equal(exp.expanded, true);
+  assert.equal(exp.zeroPct, "66.6667%");
+  assert.deepEqual(exp.ticks.map((t) => t.label), ["0.25", "0.5", "1", "2"]);
+  assert.equal(exp.pos(0.25), "0%");
+  assert.equal(exp.pos(0.5), "33.3333%");
+  assert.equal(exp.pos(1), "66.6667%");
+  assert.equal(exp.pos(2), "100%");
+  assert.match(exp.color(0.48), /^color-mix\(in srgb, var\(--score-1\) \d+%, var\(--score-cool-1\)\)$/);
+  assert.notEqual(exp.color(0.48), exp.color(0.5));
+
+  assert.equal(relScaleFor([null, 0, -1, 0.6]).expanded, false);
 });
 
 test("labels, CSV, command", () => {
@@ -292,4 +334,61 @@ test("scopeOf and URL adapt dynamically to target-specific horizon lists", () =>
   assert.deepEqual(parseUrl("hz=0,1,2,3", eu).scope.horizons, [0, 1, 2, 3], "subset matching another hub is preserved");
   assert.equal(writeUrl({ target: "ili", location: "DE", date: "2026-01-10", scope: { horizons: [1, 2, 3] } }, eu), "?hz=1,2,3");
   assert.equal(writeUrl({ target: "ili", location: "DE", date: "2026-01-10", scope: { horizons: [1, 2, 3, 4] } }, eu), "");
+});
+
+test("scoredHorizons and rowsFrom omit un-scored baseline horizons (RespiCast h=0) and adapt when baseline changes", () => {
+  const euResp = {
+    baseline_model: "respicast-quantileBaseline",
+    rankings: [
+      {
+        model_id: "respicast-hubEnsemble", has_data_in_scope: true, count: 400, wis: 130, relative_wis: 0.80,
+        by_horizon: { 0: { wis: 80, count: 80 }, 1: { wis: 110, count: 80 }, 2: { wis: 130, count: 80 }, 3: { wis: 140, count: 80 }, 4: { wis: 170, count: 80 } },
+      },
+      {
+        model_id: "respicast-quantileBaseline", has_data_in_scope: true, count: 320, wis: 165, relative_wis: 1.0,
+        by_horizon: { 1: { wis: 120, count: 80 }, 2: { wis: 150, count: 80 }, 3: { wis: 170, count: 80 }, 4: { wis: 210, count: 80 } },
+      },
+    ],
+  };
+  const rsBase = rowsFrom(euResp, { ids: ["respicast-hubEnsemble"], baseline: "respicast-quantileBaseline", scale: "natural", label: (x) => x });
+  assert.equal(rsBase.find((r) => r.id === "respicast-quantileBaseline").byH[0], null);
+  assert.equal(rsBase.find((r) => r.id === "respicast-hubEnsemble").byH[0].rel, null);
+  assert.deepEqual(scoredHorizons(rsBase, [0, 1, 2, 3, 4]), [1, 2, 3, 4]);
+
+  // Export uses scored/present horizons when no model has h=0 (e.g. baseline-only or 1-4 wk response)
+  const expNo0 = exportRows({
+    baseline_model: "respicast-quantileBaseline",
+    rankings: [euResp.rankings[1]],
+  }, {
+    order: ["respicast-quantileBaseline"],
+    ranks: new Map([["respicast-quantileBaseline", 1]]),
+    scope: { location: "states", seasons: ["2025-2026"], rank: "all", scale: "natural", fair: false, baseline: "respicast-quantileBaseline" },
+    target: "ILI incidence",
+    scopeLabel: "All countries",
+    sourceOf: () => "repo",
+  });
+  assert.equal("h0_wis_nowcast" in expNo0[0], false);
+  assert.equal(expNo0[0].h1_wis_1wk, 120);
+  assert.equal(expNo0[0].h4_wis, 210);
+
+  // Switching baseline to hubEnsemble (which does have h=0) expands scoredHorizons to [0, 1, 2, 3, 4]
+  const rsEns = rowsFrom(
+    { ...euResp, baseline_model: "respicast-hubEnsemble" },
+    { ids: ["respicast-quantileBaseline"], baseline: "respicast-hubEnsemble", scale: "natural", label: (x) => x },
+  );
+  assert.equal(rsEns.find((r) => r.id === "respicast-hubEnsemble").byH[0].rel, 1);
+  assert.deepEqual(scoredHorizons(rsEns, [0, 1, 2, 3, 4]), [0, 1, 2, 3, 4]);
+});
+
+test("URL ?cols=horizons round-trips and keeps legacy ?cols=h0,h1 parsing intact", () => {
+  const m = {
+    ...manifest, seasonById: new Map([["2024-2025", {}], ["2025-2026", {}]]),
+    modelById: new Map([["B", {}], ["m1", {}]]), targetById: new Map([["t", {}]]), locationById: new Map([["US", {}]]),
+    default_target: "t", targets: [{ id: "t" }], locations: [{ id: "US" }], recommended: [], allRounds: [{ iso: "2026-01-10", t: Date.UTC(2026, 0, 10) }],
+  };
+  const parsed = parseUrl("cols=wins,horizons", m);
+  assert.deepEqual(parsed.scores?.cols, ["wins", "horizons"]);
+  assert.equal(writeUrl({ target: "t", location: "US", date: "2026-01-10", scores: parsed.scores }, m), "?cols=wins,horizons");
+  const legacy = parseUrl("cols=h0,h1", m);
+  assert.deepEqual(legacy.scores?.cols, ["h0", "h1"]);
 });

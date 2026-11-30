@@ -2419,6 +2419,8 @@ class SandboxDataLoader:
         model_ids = model_ids or models
 
         target = target or self.config.get_default_target()
+        hm_common_status = "none"
+        hm_common_excluded: List[str] = []
         locations = self.get_locations()
         all_models_meta = self.scan_models()
         # Per-100k rates only make sense for counts; rate/proportion targets are already normalized
@@ -3076,8 +3078,37 @@ class SandboxDataLoader:
                     common = present_tdfs[0].select(join_cols).unique()
                     for tdf in present_tdfs[1:]:
                         common = common.join(tdf.select(join_cols).unique(), on=join_cols, how="inner")
-                    for mid in present_mids:
-                        model_task_dfs[mid] = model_task_dfs[mid].join(common, on=join_cols, how="inner")
+                    if not common.is_empty():
+                        hm_common_status = "ok"
+                        for mid in present_mids:
+                            model_task_dfs[mid] = model_task_dfs[mid].join(common, on=join_cols, how="inner")
+                    else:
+                        from viz.core.metrics import largest_common_subset
+                        task_sets = {
+                            mid: set(model_task_dfs[mid].select(join_cols).unique().iter_rows())
+                            for mid in present_mids
+                        }
+                        pref_base = self.config.get_default_baseline(cand_mids, target=target)
+                        inc_mids, shared_tuples = largest_common_subset(task_sets, preferred_id=pref_base)
+                        if len(inc_mids) >= 2 and shared_tuples:
+                            hm_common_status = "partial_subset"
+                            inc_set = set(inc_mids)
+                            hm_common_excluded = [m for m in present_mids if m not in inc_set]
+                            schema = {c: present_tdfs[0].schema[c] for c in join_cols}
+                            common_sub = pl.DataFrame(
+                                {c: [t[i] for t in shared_tuples] for i, c in enumerate(join_cols)},
+                                schema=schema,
+                            )
+                            for mid in list(present_mids):
+                                if mid in inc_set:
+                                    model_task_dfs[mid] = model_task_dfs[mid].join(common_sub, on=join_cols, how="inner")
+                                else:
+                                    del model_task_dfs[mid]
+                        else:
+                            hm_common_status = "empty_disjoint"
+                            hm_common_excluded = list(present_mids)
+                            for mid in present_mids:
+                                del model_task_dfs[mid]
 
             y_keys = cand_mids
             y_labels = [f"{mid} {'[LOCAL]' if all_models_meta.get(mid, {}).get('is_local') else ''}".strip() for mid in cand_mids]
@@ -3242,7 +3273,9 @@ class SandboxDataLoader:
                 m_count = meta_info.get("count", 0)
                 m_disp = meta_info.get("display_name", mid)
 
-                if m_count == 0:
+                if mid in hm_common_excluded:
+                    reason = "Excluded from shared subset (no overlapping tasks)"
+                elif m_count == 0:
                     reason = "No forecast submissions found"
                 elif season and season != "all":
                     if m_seasons:
@@ -3598,6 +3631,8 @@ class SandboxDataLoader:
             "normalize": normalize,
             "include_inactive": include_inactive,
             "inactive_models": inactive_models,
+            "common_task_status": hm_common_status,
+            "common_task_excluded_models": hm_common_excluded,
             "x_keys": x_keys,
             "x_labels": x_labels,
             "y_keys": y_keys,

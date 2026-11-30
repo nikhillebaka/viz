@@ -1,6 +1,6 @@
 /* The location picker: search, recent places, and the contextual geography map of the loaded hub
  * (U.S. tile grid, proportioned Europe squircles, MetroCast 15-state grid + interactive state HSA SVG,
- * or grouped list), plus a quiet link to open the interactive Globe.
+ * or grouped list).
  *
  * TILES, COLUMNS, matchLocations(), tileNeighbor() and nextRecent() are pure, for node tests. */
 import { h, on, storage } from "../lib/dom.js";
@@ -250,18 +250,6 @@ export function openLocationPicker(anchor, ctx) {
         box.hidden = false;
       };
 
-      const globeFoot = typeof ctx.openGlobe === "function"
-        ? h("div", { class: "lp-globe-foot" },
-          h("button", {
-            type: "button", class: "c-row",
-            onclick: () => { layer.close(true); ctx.openGlobe(); },
-          },
-          h("span", { class: "c-row-text" },
-            h("span", { class: "c-row-label" }, "Globe"),
-          ),
-          h("span", { class: "c-row-sub" }, "→")))
-        : null;
-
       const season = manifest.seasonOf(store.get().date);
       const prefetch = (e) => {
         const b = e.target.closest?.("[data-loc]");
@@ -291,7 +279,7 @@ export function openLocationPicker(anchor, ctx) {
             h("div", { class: "c-tile-grid lp-tiles" }, tiles),
             offMap.length ? h("div", { class: "lp-chips" }, offMap.map((l) => place(l, ["c-chip", l.id === current && "on"], l.name || l.id))) : null,
           ].filter(Boolean));
-        body.append(...[h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map, globeFoot].filter(Boolean));
+        body.append(h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map);
 
         const byAbbr = new Map(onMap.map((l, i) => [l.abbr, tiles[i]]));
         const mapItems = () => [...map.querySelectorAll("[data-loc]")];
@@ -393,7 +381,7 @@ export function openLocationPicker(anchor, ctx) {
       // Contextual non-US-states modes (Europe squircles, MetroCast 15-state + SVG HSAs, or generic list)
       const resultsBox = h("div", { class: "lp-results", hidden: true });
       const map = h("div", { class: "lp-map", role: "group", "aria-label": "Locations" });
-      body.append(...[h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map, globeFoot].filter(Boolean));
+      body.append(h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map);
 
       let mcStateFips = geoCls.kind === "us-metrocast"
         ? (geoCls.stateFipsOf(current) || (geoCls.coveredStateFips.size === 1 ? [...geoCls.coveredStateFips][0] : null))

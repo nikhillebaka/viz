@@ -17,7 +17,7 @@ from collections import OrderedDict
 import functools
 import math
 import threading
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import polars as pl
@@ -1700,3 +1700,118 @@ def intersect_task_keys(
         if common_df.is_empty():
             return None
     return common_df
+
+
+def largest_common_subset(
+    task_sets: Mapping[Any, Set[Any]],
+    preferred_id: Optional[Any] = None,
+) -> Tuple[List[Any], Set[Any]]:
+    """Return `(included_ids, shared_tasks)` for the largest overlapping subset (>= 2 models).
+
+    Fast-paths to all non-empty models when their full intersection is non-empty; otherwise computes
+    the exact maximum-cardinality overlapping subset (`k_max`), breaking ties toward subsets that
+    include `preferred_id`, then more shared tasks, then sorted model IDs.
+    """
+    ids = [m for m, s in task_sets.items() if s]
+    if not ids:
+        return [], set()
+    if len(ids) == 1:
+        return ids, set(task_sets[ids[0]])
+
+    ordered = sorted(ids, key=lambda m: len(task_sets[m]))
+    full = set(task_sets[ordered[0]]).intersection(*(task_sets[m] for m in ordered[1:]))
+    if full:
+        return ids, full
+
+    task_masks: Dict[Any, int] = {}
+    for idx, mid in enumerate(ids):
+        bit = 1 << idx
+        for task in task_sets[mid]:
+            task_masks[task] = task_masks.get(task, 0) | bit
+
+    if not task_masks:
+        return [], set()
+    k_max = max(mask.bit_count() for mask in task_masks.values())
+    if k_max < 2:
+        return [], set()
+
+    # Every subset of size k_max is an exact intersection of its members since no task hits > k_max models.
+    tasks_by_mask: Dict[int, Set[Any]] = {}
+    for task, mask in task_masks.items():
+        if mask.bit_count() == k_max:
+            tasks_by_mask.setdefault(mask, set()).add(task)
+
+    pref_bit = (1 << ids.index(preferred_id)) if preferred_id in ids else 0
+    best_mask: Optional[int] = None
+    best_key: Optional[Tuple[int, int, Tuple[str, ...]]] = None
+    for mask, shared in tasks_by_mask.items():
+        subset_sorted = tuple(sorted(str(ids[i]) for i in range(len(ids)) if (mask >> i) & 1))
+        key = (0 if (mask & pref_bit) else 1, -len(shared), subset_sorted)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_mask = mask
+
+    assert best_mask is not None
+    included = [ids[i] for i in range(len(ids)) if (best_mask >> i) & 1]
+    return included, tasks_by_mask[best_mask]
+
+
+def find_common_tasks_with_subset(
+    model_dfs: Dict[str, Any],
+    target: str = "wk inc flu hosp",
+    locations: Optional[List[str]] = None,
+    reference_dates: Optional[List[str]] = None,
+    extra_task_ids: Optional[Sequence[str]] = None,
+    output_type: str = "quantile",
+    preferred_model: Optional[str] = None,
+) -> Tuple[Set[Tuple[Any, ...]], List[str], List[str], str]:
+    """Find common tasks across models, falling back to the largest overlapping subset (>= 2 models)."""
+    if not model_dfs:
+        return set(), [], [], "empty_disjoint"
+
+    extra_cols = sorted(str(c) for c in (extra_task_ids or ()))
+    mids = list(model_dfs.keys())
+    outcomes = ordered_map_outcomes(
+        lambda df_raw: model_task_keys(
+            df_raw,
+            target,
+            locations,
+            reference_dates,
+            extra_task_ids=extra_cols,
+            output_type=output_type,
+        ),
+        list(model_dfs.values()),
+    )
+
+    eligible: Dict[str, Set[Tuple[Any, ...]]] = {}
+    for mid, (ok, tasks_df) in zip(mids, outcomes):
+        if not ok:
+            raise tasks_df
+        if tasks_df is None or tasks_df.is_empty():
+            continue
+        if not extra_cols:
+            tset: Set[Tuple[Any, ...]] = {
+                (str(r[0]), str(r[1]), int(r[2])) for r in tasks_df.iter_rows()
+            }
+        else:
+            tset = {
+                (str(r[0]), str(r[1]), int(r[2])) + tuple(str(x) for x in r[3:])
+                for r in tasks_df.iter_rows()
+            }
+        if tset:
+            eligible[mid] = tset
+
+    if not eligible:
+        return set(), [], [], "empty_disjoint"
+    if len(eligible) == 1:
+        only_mid = next(iter(eligible))
+        return set(), [only_mid], [], "single_model"
+
+    included, shared = largest_common_subset(eligible, preferred_id=preferred_model)
+    if not shared or len(included) < 2:
+        return set(), [], list(eligible.keys()), "empty_disjoint"
+
+    included_set = set(included)
+    excluded = [m for m in eligible if m not in included_set]
+    status = "ok" if not excluded else "partial_subset"
+    return shared, included, excluded, status

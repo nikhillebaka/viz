@@ -750,7 +750,7 @@ class BriefingBuilder:
                 row = {
                     "rank": idx + 1,
                     "model_id": r.get("model_id"),
-                    "relative_wis": round(float(r["relative_wis"]), 2) if _finite(r.get("relative_wis")) else None,
+                    "relative_wis": round(float(r["relative_wis"]), 3) if _finite(r.get("relative_wis")) else None,
                     "wis": round(float(r["wis"]) * err_scale, 2) if _finite(r.get("wis")) else None,
                     "mae": round(float(r["mae"]) * err_scale, 2) if _finite(r.get("mae")) else None,
                     "cov50": round(float(r["cov50"]), 1) if _finite(r.get("cov50")) else None,

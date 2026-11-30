@@ -186,13 +186,13 @@ export function horizonFigure(svg, rows, o) {
   for (const r of active) {
     for (const [k, cell] of Object.entries(r.byH || {})) {
       const n = Number(k);
-      if (Number.isInteger(n) && (cell?.wis != null || cell?.rel != null)) hSet.add(n);
+      if (Number.isInteger(n) && cell?.rel != null) hSet.add(n);
     }
   }
   const hs = hSet.size ? [...hSet].sort((a, b) => a - b) : [0, 1, 2, 3];
   const series = active.map((r) => ({
     id: r.id, label: r.label, dot: r.dot, base: r.baseline,
-    pts: hs.map((hh) => [hh, r.baseline ? 1 : r.byH[hh]?.rel ?? null]),
+    pts: hs.map((hh) => [hh, r.byH[hh]?.rel ?? null]),
   }));
   const ax = ratioAxis(series.flatMap((se) => se.pts.map((p) => p[1])));
   lineFigure(svg, {

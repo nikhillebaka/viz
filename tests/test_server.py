@@ -51,6 +51,15 @@ class TestServerAPI(unittest.TestCase):
         finally:
             conn.close()
 
+    def _request_raw(self, method: str, path: str) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
     def test_status_metadata_and_manifest_endpoints(self):
         status_code, status_data = self._request("GET", "/api/status")
         self.assertEqual(status_code, 200)
@@ -143,6 +152,21 @@ class TestServerAPI(unittest.TestCase):
         del_status, del_data = self._request("POST", "/api/ensemble/delete", body={"ensemble_id": ens_id})
         self.assertEqual(del_status, 200)
         self.assertEqual(del_data.get("status"), "ok")
+
+    def test_favicon_assets(self):
+        ico_header = b"\x00\x00\x01\x00"
+        for route in ("/favicon.ico", "/next/favicon.ico"):
+            status, headers, body = self._request_raw("GET", route)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("content-type"), "image/x-icon")
+            self.assertTrue(body.startswith(ico_header))
+
+        status, headers, body = self._request_raw("GET", "/next/favicon.svg")
+        self.assertEqual(status, 200)
+        self.assertTrue((headers.get("content-type") or "").startswith("image/svg+xml"))
+        svg_text = body.decode("utf-8")
+        self.assertIn("<svg", svg_text)
+        self.assertIn("prefers-color-scheme: light", svg_text)
 
 
 if __name__ == "__main__":

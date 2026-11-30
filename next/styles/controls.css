@@ -38,7 +38,7 @@
 .c-pill.sm.icon { width: var(--size-control-sm); padding: 0; }
 /* a trailing chevron is lighter than text: less room after it */
 .c-pill:not(.icon):has(> .c-chev:last-child) { padding-right: var(--space-12); }
-.c-pill-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.c-pill-label { min-width: 0; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- button: inside a control or a panel ---------- */
 .c-btn {

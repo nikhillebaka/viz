@@ -14,7 +14,9 @@ _TESTS_DIR = Path(__file__).resolve().parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
 
-from conftest import SYNTH_TARGET, build_synthetic_hub  # noqa: E402
+import polars as pl  # noqa: E402
+
+from conftest import SYNTH_QUANTILES, SYNTH_SEASONS, SYNTH_TARGET, build_synthetic_hub  # noqa: E402
 from viz.core.data_loader import SandboxDataLoader  # noqa: E402
 from viz.core.evaluation import EvaluationEngine, EvaluationParams  # noqa: E402
 
@@ -162,6 +164,80 @@ class TestEvaluation(unittest.TestCase):
         self.assertGreater(alpha["mae_log"], 0.0)
         self.assertLess(alpha["wis_log"], alpha["wis"])
         self.assertLess(alpha["relative_wis_log"], 1.0)
+
+    def test_fair_mode_falls_back_to_largest_overlapping_subset(self):
+        """When one selected model has disjoint rounds, fair=True scores the largest overlapping subset."""
+        tmp = Path(tempfile.mkdtemp(prefix="viz-fair-sub-")).resolve()
+        try:
+            hub_dir = build_synthetic_hub(tmp / "hub")
+            # Write Model-Disjoint only on week 0 (2024-12-07), where baseline/Alpha/Beta have no rounds
+            ref_d = SYNTH_SEASONS["2024-2025"][0].isoformat()
+            d_dir = hub_dir / "model-output" / "Model-Disjoint"
+            d_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {
+                    "reference_date": ref_d,
+                    "target": SYNTH_TARGET,
+                    "horizon": 0,
+                    "target_end_date": ref_d,
+                    "location": loc,
+                    "output_type": "quantile",
+                    "output_type_id": q,
+                    "value": 100.0,
+                }
+                for loc in ("US", "25", "36")
+                for q in SYNTH_QUANTILES
+            ]
+            pl.DataFrame(rows).write_csv(d_dir / f"{ref_d}-Model-Disjoint.csv")
+
+            loader = SandboxDataLoader(
+                hub_dir,
+                include_remote=False,
+                cache_dir=tmp / "cache",
+                surveillance_dir=tmp / "surv",
+            )
+            engine = EvaluationEngine(hub_dir, loader)
+            models = ["Model-Alpha", "Model-Beta", "Model-Disjoint", "FluSight-baseline"]
+            res = engine.evaluate(EvaluationParams(
+                models=models,
+                season="2024-2025",
+                location="states",
+                fair=True,
+            ))
+            self.assertEqual(res.common_task_status, "partial_subset")
+            self.assertEqual(set(res.common_task_models or []), {"Model-Alpha", "Model-Beta", "FluSight-baseline"})
+            self.assertEqual(res.common_task_excluded_models, ["Model-Disjoint"])
+            self.assertIn("Model-Disjoint", res.common_task_message or "")
+            self.assertGreater(res.common_tasks_count or 0, 0)
+
+            by_id = {r["model_id"]: r for r in res.rankings}
+            for inc_mid in ("Model-Alpha", "Model-Beta", "FluSight-baseline"):
+                self.assertTrue(by_id[inc_mid]["has_data_in_scope"])
+                self.assertEqual(by_id[inc_mid]["count"], res.common_tasks_count)
+            self.assertFalse(by_id["Model-Disjoint"]["has_data_in_scope"])
+            self.assertEqual(by_id["Model-Disjoint"]["count"], 0)
+            self.assertIn("Excluded from shared subset", by_id["Model-Disjoint"]["status_note"])
+
+            # Per-location parity matches leaderboard for included and excluded models
+            loc_alpha = engine.evaluate_model_locations("Model-Alpha", EvaluationParams(
+                models=models, season="2024-2025", location="states", fair=True,
+            ))
+            ev_ma = engine.evaluate(EvaluationParams(
+                models=models, season="2024-2025", location="25", fair=True,
+            ))
+            row_ma = next(r for r in ev_ma.rankings if r["model_id"] == "Model-Alpha")
+            self.assertAlmostEqual(loc_alpha["locations"]["25"]["wis"], row_ma["wis"], places=6)
+
+            # Pairwise disjoint across seasons still resolves to empty_disjoint
+            disjoint = engine.evaluate(EvaluationParams(
+                models=["Model-Legacy", "Model-Disjoint"],
+                season="all",
+                location="states",
+                fair=True,
+            ))
+            self.assertEqual(disjoint.common_task_status, "empty_disjoint")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
