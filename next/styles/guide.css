@@ -98,6 +98,8 @@
 .gd-gloss { display: grid; grid-template-columns: minmax(9em, auto) 1fr; gap: var(--space-6) var(--space-16); margin: 0; max-width: 64ch; font-size: var(--text-control); line-height: 1.5; }
 .gd-gloss dt { font-weight: var(--weight-medium); }
 .gd-gloss dd { margin: 0; }
+.gd-about { margin: 0 0 var(--space-16); }
+.gd-about dt { color: var(--ink-primary); }
 .gd-keys { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: var(--space-6) var(--space-16); margin: 0 0 var(--space-20); font-size: var(--text-control); }
 .gd-keys dt { display: flex; align-items: center; gap: var(--space-4); white-space: nowrap; }
 .gd-keys dd { margin: 0; }

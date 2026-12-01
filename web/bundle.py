@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import logging
@@ -13,12 +14,21 @@ import struct
 import socket
 import threading
 import time
-from typing import Any, BinaryIO, Deque, Dict, Optional, Set
+from typing import Any, BinaryIO, Deque, Dict, List, Optional, Set, Tuple
 import zlib
 
 import polars as pl
 
+from viz.core.cache_manager import NULL_VALUES
+from viz.core.ingest import (
+    CSV_SCHEMA_OVERRIDES,
+    RESERVED_MODEL_IDS,
+    SingleModelIncompatibleError,
+    SingleModelTooLargeError,
+    inspect_parquet_limits,
+)
 from viz.core.paths import inspect_local_hub, is_hub_dir
+from viz.core.yaml_lite import MAX_METADATA_FILE_BYTES
 from viz.remote.hubs import assess_compatibility
 from viz.web.config import WebConfig
 
@@ -27,9 +37,9 @@ logger = logging.getLogger("viz.web.bundle")
 VZB1_MAGIC = b"VZB1"
 _MAX_PATH_LEN = 240
 _CHUNK_SIZE = 65536
-MAX_METADATA_FILE_BYTES = 64 * 1024
+MAX_CONFIG_JSON_BYTES = 4 * 1024 * 1024
 _SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_RESERVED_MODEL_NAMES = frozenset({"synthetic", "remote"})
+_COMPACT_CSV_SCHEMA = {**CSV_SCHEMA_OVERRIDES, "horizon": pl.Int32, "value": pl.Float64}
 
 
 class UploadTooLargeError(Exception):
@@ -41,7 +51,15 @@ class UploadValidationError(Exception):
 
 
 class UploadIncompatibleError(Exception):
-    """Raised with HTTP 422 when an uploaded directory is not a compatible Hubverse hub."""
+    """Raised with HTTP 422 when an uploaded directory or model is not compatible with a Hubverse hub."""
+
+    def __init__(self, message: str, *, suggested_hub: Optional[Dict[str, str]] = None):
+        super().__init__(message)
+        self.suggested_hub = suggested_hub
+
+
+class UploadConflictError(Exception):
+    """Raised with HTTP 409 when a single-model upload conflicts with an existing model ID."""
 
 
 class UploadTimeoutError(UploadValidationError):
@@ -64,14 +82,8 @@ class BundleStats:
     file_count: int
 
 
-def validate_hubverse_relpath(raw_path: Any) -> Optional[str]:
-    """
-    Validate and normalize a candidate relative path inside a Hubverse hub folder.
-
-    Returns a normalized POSIX relative path (e.g. `model-output/Team-Mod/2025-11-01-Team-Mod.parquet`)
-    or `None` if the path contains traversal, unsafe characters, hidden files, symlinks/drives, or lies
-    outside the strict Hubverse file allowlist.
-    """
+def _normalize_safe_relpath(raw_path: Any, *, max_depth: int) -> Optional[List[str]]:
+    """Validate common path safety invariants and split into normalized segments."""
     if not isinstance(raw_path, str):
         return None
     if "\x00" in raw_path or "\\" in raw_path or ":" in raw_path:
@@ -82,15 +94,28 @@ def validate_hubverse_relpath(raw_path: Any) -> Optional[str]:
     if any(ord(c) < 32 for c in clean):
         return None
 
-    parts = [p for p in clean.split("/")]
-    if not parts or len(parts) > 5:
+    parts = clean.split("/")
+    if not parts or len(parts) > max_depth:
         return None
     for seg in parts:
         if not seg or seg in (".", "..") or seg.startswith(".") or not _SAFE_SEG_RE.match(seg):
             return None
+    return parts
+
+
+def validate_hubverse_relpath(raw_path: Any) -> Optional[str]:
+    """
+    Validate and normalize a candidate relative path inside a Hubverse hub folder.
+
+    Returns a normalized POSIX relative path (e.g. `model-output/Team-Mod/2025-11-01-Team-Mod.parquet`)
+    or `None` if the path contains traversal, unsafe characters, hidden files, symlinks/drives, or lies
+    outside the strict Hubverse file allowlist.
+    """
+    parts = _normalize_safe_relpath(raw_path, max_depth=5)
+    if parts is None:
+        return None
 
     norm = "/".join(parts)
-
     top = parts[0]
     ext = Path(parts[-1]).suffix.lower()
 
@@ -99,13 +124,38 @@ def validate_hubverse_relpath(raw_path: Any) -> Optional[str]:
     if top == "model-metadata":
         return norm if len(parts) == 2 and ext in (".yml", ".yaml", ".json") else None
     if top in ("model-output", "local-output"):
-        if len(parts) != 3 or parts[1].lower() in _RESERVED_MODEL_NAMES:
+        if len(parts) != 3 or parts[1].lower() in RESERVED_MODEL_IDS:
             return None
         return norm if ext in (".parquet", ".csv") else None
     if top == "target-data":
         return norm if len(parts) in (2, 3) and ext in (".parquet", ".csv") else None
     if top == "auxiliary-data":
         return norm if len(parts) in (2, 3, 4) and ext in (".csv", ".json", ".parquet") else None
+
+    return None
+
+
+def validate_model_upload_relpath(raw_path: Any) -> Optional[str]:
+    """
+    Validate and normalize a candidate relative path inside a single-model upload bundle.
+
+    Allowed:
+      - `forecasts/<subpath>` (2–4 segments) ending in `.parquet`, `.csv`, or `.csv.gz`
+      - `metadata.yml`, `metadata.yaml`, or `metadata.json` (1 segment)
+    """
+    parts = _normalize_safe_relpath(raw_path, max_depth=4)
+    if parts is None:
+        return None
+
+    norm = "/".join(parts)
+    if len(parts) == 1:
+        ext = Path(parts[0]).suffix.lower()
+        return norm if parts[0].lower().startswith("metadata.") and ext in (".yml", ".yaml", ".json") else None
+
+    if parts[0] == "forecasts" and 2 <= len(parts) <= 4:
+        low_name = parts[-1].lower()
+        if low_name.endswith(".parquet") or low_name.endswith(".csv") or low_name.endswith(".csv.gz"):
+            return norm
 
     return None
 
@@ -286,6 +336,8 @@ def extract_vzb1_stream(
     *,
     is_gzip: bool = True,
     sock: Any = None,
+    path_validator: Any = validate_hubverse_relpath,
+    metadata_prefixes: Tuple[str, ...] = ("model-metadata/",),
 ) -> BundleStats:
     """
     Stream-parse a VZB1 archive (optionally gzipped) directly to `dest_dir` with strict security caps.
@@ -344,7 +396,7 @@ def extract_vzb1_stream(
         except UnicodeDecodeError as exc:
             raise UploadValidationError("Archive member path is not valid UTF-8") from exc
 
-        rel = validate_hubverse_relpath(raw_path)
+        rel = path_validator(raw_path)
         if rel is None:
             raise UploadValidationError(f"Disallowed file path in hub bundle: '{raw_path}'")
         if rel in seen_paths:
@@ -352,9 +404,13 @@ def extract_vzb1_stream(
         seen_paths.add(rel)
 
         file_len = struct.unpack("<Q", stream.read_exact(8))[0]
-        if rel.startswith("model-metadata/") and file_len > MAX_METADATA_FILE_BYTES:
+        if any(rel.startswith(p) for p in metadata_prefixes) and file_len > MAX_METADATA_FILE_BYTES:
             raise UploadTooLargeError(
                 f"Model metadata file '{rel}' exceeds {MAX_METADATA_FILE_BYTES // 1024} KB limit"
+            )
+        if rel.startswith("hub-config/") and rel.lower().endswith(".json") and file_len > MAX_CONFIG_JSON_BYTES:
+            raise UploadTooLargeError(
+                f"Hub config file '{rel}' exceeds {MAX_CONFIG_JSON_BYTES // (1024 * 1024)} MB limit"
             )
         if file_len > cfg.max_uncompressed_bytes or (extracted_bytes + file_len) > cfg.max_uncompressed_bytes:
             raise UploadTooLargeError(
@@ -378,12 +434,40 @@ def extract_vzb1_stream(
     )
 
 
+def extract_model_vzb1_stream(
+    rfile: BinaryIO,
+    content_length: int,
+    dest_dir: Path,
+    cfg: WebConfig,
+    *,
+    is_gzip: bool = True,
+    sock: Any = None,
+) -> BundleStats:
+    """Stream-parse a single-model VZB1 bundle (forecasts + optional metadata file)."""
+    return extract_vzb1_stream(
+        rfile,
+        content_length,
+        dest_dir,
+        cfg,
+        is_gzip=is_gzip,
+        sock=sock,
+        path_validator=validate_model_upload_relpath,
+        metadata_prefixes=("metadata.",),
+    )
+
+
 def _probe_readable_table(path: Path) -> None:
     ext = path.suffix.lower()
     if ext == ".parquet":
+        try:
+            inspect_parquet_limits(path)
+        except SingleModelTooLargeError as exc:
+            raise UploadTooLargeError(str(exc)) from exc
+        except SingleModelIncompatibleError as exc:
+            raise UploadIncompatibleError(str(exc)) from exc
         pl.scan_parquet(path).limit(1).collect()
     elif ext == ".csv":
-        pl.read_csv(path, n_rows=2, infer_schema_length=0)
+        pl.scan_csv(path, infer_schema_length=0, null_values=NULL_VALUES).limit(2).collect()
 
 
 def validate_extracted_hub(staging_dir: Path) -> Dict[str, Any]:
@@ -413,6 +497,8 @@ def validate_extracted_hub(staging_dir: Path) -> Dict[str, Any]:
 
     tasks_file = staging_dir / "hub-config" / "tasks.json"
     if tasks_file.is_file():
+        if tasks_file.stat().st_size > MAX_CONFIG_JSON_BYTES:
+            raise UploadTooLargeError("hub-config/tasks.json exceeds size limit")
         admin_file = staging_dir / "hub-config" / "admin.json"
         try:
             tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
@@ -423,6 +509,8 @@ def validate_extracted_hub(staging_dir: Path) -> Dict[str, Any]:
             raise UploadIncompatibleError("hub-config/tasks.json must contain a JSON object")
         admin: Dict[str, Any] = {}
         if admin_file.is_file():
+            if admin_file.stat().st_size > MAX_CONFIG_JSON_BYTES:
+                raise UploadTooLargeError("hub-config/admin.json exceeds size limit")
             try:
                 loaded_admin = json.loads(admin_file.read_text(encoding="utf-8"))
             except Exception as exc:
@@ -439,10 +527,22 @@ def validate_extracted_hub(staging_dir: Path) -> Dict[str, Any]:
         if not compat.get("supported"):
             raise UploadIncompatibleError(str(compat.get("reason") or "Hub schema is not compatible with viz."))
 
+    # Check Parquet footer/schema limits on every uploaded Parquet file before indexing
+    for pq_file in Path(staging_dir).rglob("*.parquet"):
+        if pq_file.is_file():
+            try:
+                inspect_parquet_limits(pq_file)
+            except SingleModelTooLargeError as exc:
+                raise UploadTooLargeError(str(exc)) from exc
+            except SingleModelIncompatibleError as exc:
+                raise UploadIncompatibleError(str(exc)) from exc
+
     # Spot-check up to 3 data files so corrupt payloads fail cleanly on upload
     for sample_file in (forecast_files[:2] + truth_files[:1]):
         try:
             _probe_readable_table(sample_file)
+        except (UploadTooLargeError, UploadIncompatibleError):
+            raise
         except Exception as exc:
             logger.debug("Table probe failed for %s: %s", sample_file, exc)
             raise UploadIncompatibleError(
@@ -459,21 +559,80 @@ def validate_extracted_hub(staging_dir: Path) -> Dict[str, Any]:
     return info
 
 
-class UploadRateLimiter:
-    """Thread-safe per-IP sliding window rate limiter + global concurrency cap for uploads."""
+def compact_uploaded_csvs(staging_dir: Path) -> int:
+    """
+    Stream-convert uploaded Hubverse CSV forecast files under model-output/ and local-output/ into
+    zstd-compressed Parquet files and remove the raw CSVs so disk/quota overhead is ~15x smaller.
+    Returns the final byte footprint of `staging_dir`.
+    """
+    root = Path(staging_dir).resolve()
+    csv_files: list[Path] = []
+    for sub in ("model-output", "local-output"):
+        d = root / sub
+        if d.is_dir():
+            csv_files.extend(
+                p for p in d.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() == ".csv"
+                and not p.name.startswith(".")
+                and not p.with_suffix(".parquet").exists()
+            )
 
-    def __init__(self, rate_per_min: int, max_concurrent: int):
-        self._rate = max(1, int(rate_per_min))
+    def _convert(csv_path: Path) -> None:
+        dest_pq = csv_path.with_suffix(".parquet")
+        tmp_pq = csv_path.with_name(f".{csv_path.stem}.tmp.{os.getpid()}.{threading.get_ident()}.parquet")
+        try:
+            try:
+                pl.scan_csv(
+                    csv_path,
+                    schema_overrides=_COMPACT_CSV_SCHEMA,
+                    null_values=NULL_VALUES,
+                    ignore_errors=False,
+                ).sink_parquet(tmp_pq, compression="zstd")
+            except Exception:
+                pl.scan_csv(
+                    csv_path,
+                    infer_schema_length=0,
+                    null_values=NULL_VALUES,
+                ).sink_parquet(tmp_pq, compression="zstd")
+            os.replace(tmp_pq, dest_pq)
+            try:
+                os.chmod(dest_pq, 0o600)
+            except OSError:
+                pass
+            csv_path.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.debug("Skipping CSV->Parquet compaction for %s: %s", csv_path, exc)
+        finally:
+            tmp_pq.unlink(missing_ok=True)
+
+    if csv_files:
+        max_workers = min(2, len(csv_files))
+        if max_workers <= 1:
+            for p in csv_files:
+                _convert(p)
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="viz-compact") as pool:
+                list(pool.map(_convert, csv_files))
+
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+
+class SlidingWindowLimiter:
+    """Thread-safe per-key sliding-window rate limiter."""
+
+    def __init__(self, rate_per_window: int, window_seconds: float = 60.0):
+        self._rate = max(1, int(rate_per_window))
+        self._window = max(1.0, float(window_seconds))
         self._lock = threading.Lock()
         self._hits: Dict[str, Deque[float]] = {}
         self._last_prune = 0.0
-        self._sem = threading.Semaphore(max(1, int(max_concurrent)))
 
     def _prune_stale_unlocked(self, cutoff: float, ts: float) -> None:
-        if len(self._hits) <= 256 and abs(ts - self._last_prune) < 60.0:
+        if len(self._hits) <= 256 and abs(ts - self._last_prune) < self._window:
             return
         self._last_prune = ts
-        stale_keys = []
+        stale_keys: List[str] = []
         for ip_key, q in self._hits.items():
             while q and q[0] <= cutoff:
                 q.popleft()
@@ -482,25 +641,42 @@ class UploadRateLimiter:
         for ip_key in stale_keys:
             del self._hits[ip_key]
 
-    def acquire(self, client_ip: str, *, now: Optional[float] = None) -> None:
-        """Reserve an upload slot or raise RateLimitExceededError."""
-        ts = time.time() if now is None else now
-        cutoff = ts - 60.0
-        key = (client_ip or "unknown").strip() or "unknown"
+    def check_and_record(self, key: str, *, now: Optional[float] = None) -> bool:
+        """Record a hit if below the limit and return True; return False when rate-limited."""
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - self._window
+        norm_key = (key or "unknown").strip() or "unknown"
         with self._lock:
             self._prune_stale_unlocked(cutoff, ts)
-            q = self._hits.setdefault(key, deque())
+            q = self._hits.setdefault(norm_key, deque())
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= self._rate:
                 if not q:
-                    self._hits.pop(key, None)
-                raise RateLimitExceededError("Too many uploads from your address; please wait a minute and try again.")
-            if not self._sem.acquire(blocking=False):
-                if not q:
-                    self._hits.pop(key, None)
-                raise RateLimitExceededError("Server is busy processing other hub uploads; please retry shortly.")
+                    self._hits.pop(norm_key, None)
+                return False
             q.append(ts)
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+class UploadRateLimiter:
+    """Thread-safe per-IP sliding window rate limiter + global concurrency cap for uploads."""
+
+    def __init__(self, rate_per_min: int, max_concurrent: int):
+        self._window = SlidingWindowLimiter(rate_per_min, window_seconds=60.0)
+        self._sem = threading.Semaphore(max(1, int(max_concurrent)))
+
+    def acquire(self, client_ip: str, *, now: Optional[float] = None) -> None:
+        """Reserve an upload slot or raise RateLimitExceededError."""
+        if not self._sem.acquire(blocking=False):
+            raise RateLimitExceededError("Server is busy processing other hub uploads; please retry shortly.")
+        if not self._window.check_and_record(client_ip, now=now):
+            self._sem.release()
+            raise RateLimitExceededError("Too many uploads from your address; please wait a minute and try again.")
 
     def release(self) -> None:
         """Release the global upload concurrency slot."""

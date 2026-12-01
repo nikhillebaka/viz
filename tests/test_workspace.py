@@ -420,18 +420,20 @@ class TestHubManagerAndHttpIsolation(unittest.TestCase):
             st_a, _ = self._req("POST", port, "/api/workspace/add", {"path": str(self.flu_hub)})
             self.assertEqual(st_a, 403)
 
-            # Mutating remote/cache/ensemble POST routes are blocked in web mode
+            # Mutating remote/cache/disk-save POST routes are blocked in web mode
             for p, payload in (
                 ("/api/remote/add", {"bucket": "cdcepi-flusight-forecast-hub"}),
                 ("/api/remote/sync", {"hub": "flusight"}),
                 ("/api/cache/refresh", {}),
                 ("/api/cache/clear", {}),
-                ("/api/ensemble/create", {"name": "x", "models": ["CovidTeam-Beta", "other"]}),
                 ("/api/ensemble/save", {"ensemble_id": "synth_x"}),
-                ("/api/ensemble/delete", {"ensemble_id": "synth_x"}),
             ):
                 st_m, _ = self._req("POST", port, p, payload)
                 self.assertEqual(st_m, 403, f"expected 403 for {p} in web mode")
+
+            # Session-scoped synthetic ensemble creation validates constituent models instead of 403
+            st_ec, _ = self._req("POST", port, "/api/ensemble/create", {"name": "x", "models": ["CovidTeam-Beta", "other"]})
+            self.assertEqual(st_ec, 400)
 
             # Read-only ensemble preview remains permitted
             st_prev, _ = self._req("POST", port, "/api/ensemble/preview", {"models": ["CovidTeam-Beta"], "method": "median"})

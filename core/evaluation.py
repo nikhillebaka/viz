@@ -423,7 +423,9 @@ class EvaluationEngine:
                 )
             else:
                 info = all_models.get(mid)
-                if info is not None and "raw_name" in info:
+                if info is None:
+                    continue
+                if "raw_name" in info:
                     raw_id = str(info["raw_name"])
                     is_local = bool(info.get("is_local", False))
                 else:
@@ -459,6 +461,14 @@ class EvaluationEngine:
         )
         if params.horizons is not None:
             raw += f"|horizons={sorted(set(int(h) for h in params.horizons))}"
+        if hasattr(self.loader, "ensemble_mgr"):
+            ens_sig = self.loader.ensemble_mgr.owner_signature()
+            if ens_sig[2]:
+                raw += f"|synth={ens_sig}"
+        from viz.core.overlay import current_overlay
+        overlay = current_overlay()
+        if overlay.has_models:
+            raw += f"|uploaded={overlay.signature()}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _baseline_meta(

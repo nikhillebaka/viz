@@ -22,12 +22,23 @@ from viz.core.cache_manager import ParquetCacheManager, NULL_VALUES, filter_quan
 from viz.core.calendar import CalendarSpec, infer_calendar
 from viz.core.config import VizConfig
 from viz.core.geo import GeoGraph, HHS_REGIONS, STATE_TO_HHS_REGION, build_geo_graph
+from viz.core.ingest import (
+    _atomic_write_text_core,
+    validate_iso_date_str,
+    validate_safe_model_segment,
+)
 from viz.core.metrics import attach_wis_per_100k, find_quantile_column, score_forecasts, score_task_wis
+from viz.core.overlay import current_overlay
 from viz.core.parallel import ordered_map
 from viz.core.peak_data import PeakService
 from viz.core.peaks import is_peak_target
-from viz.core.synthetic_ensemble import SyntheticEnsembleManager, SyntheticEnsembleConfig
+from viz.core.synthetic_ensemble import (
+    SyntheticEnsembleConfig,
+    SyntheticEnsembleManager,
+    current_ensemble_owner,
+)
 from viz.core.truth import is_flu_hosp_target, reconcile_weekly_series
+from viz.core.yaml_lite import validate_metadata_yaml_text
 
 logger = logging.getLogger("viz.data_loader")
 
@@ -1311,29 +1322,35 @@ class SandboxDataLoader:
                 })
             del models[hub_key_id]
 
-    def scan_models(self, force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+    def scan_models(self, force_refresh: bool = False, *, include_overlays: bool = True) -> Dict[str, Dict[str, Any]]:
         """
         Scan both model-output/ and local-output/ for available models.
         Returns dict of model_id -> metadata. Cached by directory mtime for high performance.
         Disambiguates name collisions between local and production models.
+        Pass `include_overlays=False` when building shared, visitor-agnostic caches.
         """
+        def _finalize(base: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+            if not include_overlays:
+                return dict(base or {})
+            return self._attach_synthetic_models(self._attach_uploaded_models(base))
+
         dir_sig, current_mtime = self._models_dir_state(fresh=force_refresh)
         # Read the published (models, sig) pair once; never re-read the attributes after the check
         with self._models_cache_lock:
             cached, cached_sig = self._models_cache, self._models_dir_sig
         if not force_refresh and cached is not None and cached_sig == dir_sig:
-            return cached
+            return _finalize(cached)
 
         # Rebuild OUTSIDE `_models_cache_lock` so readers never stall. One builder at a time; while it
         # runs, other readers are served the previous inventory instead of queueing behind it.
         if not self._models_build_lock.acquire(blocking=force_refresh or cached is None):
-            return cached  # type: ignore[return-value]
+            return _finalize(cached)
         try:
             if not force_refresh:
                 with self._models_cache_lock:
                     cached, cached_sig = self._models_cache, self._models_dir_sig
                 if cached is not None and cached_sig == dir_sig:
-                    return cached
+                    return _finalize(cached)
             with self._models_cache_lock:
                 gen = self._models_gen
             models = self._build_models_inventory()
@@ -1342,7 +1359,7 @@ class SandboxDataLoader:
                     self._models_cache = models
                     self._models_cache_mtime = current_mtime
                     self._models_dir_sig = dir_sig
-            return models
+            return _finalize(models)
         finally:
             self._models_build_lock.release()
 
@@ -1449,55 +1466,121 @@ class SandboxDataLoader:
             models.update(self._scan_hub_models(set(models)))
             self._deduplicate_repo_and_hub_models(models)
 
-        # 4. Dynamic and saved synthetic ensembles
-        if hasattr(self, "ensemble_mgr"):
-            for ens in self.ensemble_mgr.list_ensembles():
-                eid = ens["id"]
-                comp_models = (ens.get("state_models", []) + ens.get("national_models", [])) if ens.get("spatial_split") else ens.get("models", [])
-                ens_dates_set = set()
-                ens_targets_set = set()
-                for c_mid in comp_models:
-                    if c_mid in models:
-                        ens_dates_set.update(models[c_mid].get("dates", []))
-                        ens_targets_set.update(models[c_mid].get("targets", []))
-                ens_dates = sorted(list(ens_dates_set), reverse=True)
-                seasons = sorted(list(set(cal.season_for_date(d) for d in ens_dates)), reverse=True)
-                models[eid] = {
-                    "id": eid,
-                    "raw_name": eid,
-                    "name": ens.get("name", eid),
-                    "display_name": f"{ens.get('name', eid)} [SYNTHETIC]",
-                    "is_local": True,
-                    "is_synthetic": True,
-                    "source": "synthetic",
-                    "synthetic_config": ens,
-                    "path": str(self.ensemble_mgr.synthetic_dir / eid) if ens.get("is_saved") else "",
-                    "count": len(ens_dates),
-                    "dates": ens_dates,
-                    "seasons": seasons,
-                    "targets": sorted(list(ens_targets_set)) if ens_targets_set else [],
-                    "output_types": ["quantile"],
-                    "extra_task_ids": [],
-                    "has_samples": False,
-                    "has_pmf": False,
-                    "from_samples": False,
-                    "family": "Synthetic Ensemble",
-                    "min_date": ens_dates[-1] if ens_dates else None,
-                    "max_date": ens_dates[0] if ens_dates else None,
-                }
-
         return models
 
+    def _attach_uploaded_models(self, base_models: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+        """Attach the active visitor's private single-model uploads without mutating `base_models`."""
+        if base_models is None:
+            return {}
+        overlay = current_overlay()
+        if not overlay.has_models:
+            return base_models
+        now_ts = time.time()
+        cal = self.get_calendar()
+        out = dict(base_models)
+        for mid, ent in overlay.models.items():
+            if mid in out:
+                continue
+            m = ent.meta or {}
+            dates = sorted(str(d) for d in (m.get("dates") or []) if d)
+            seasons = sorted({cal.season_for_date(d) for d in dates}) if dates else list(m.get("seasons") or [])
+            exp = m.get("expires_at")
+            ttl_rem = max(0, int(round(float(exp) - now_ts))) if ent.tier == "ephem" and exp is not None else None
+            out[mid] = {
+                "id": mid,
+                "raw_name": mid,
+                "display_name": mid,
+                "is_local": False,
+                "is_synthetic": False,
+                "is_uploaded": True,
+                "is_ephemeral": True,
+                "uploaded_tier": ent.tier,
+                "ttl_seconds_remaining": ttl_rem,
+                "source": "uploaded",
+                "path": str(ent.quantiles_parquet.parent) if ent.quantiles_parquet else "",
+                "count": len(dates),
+                "dates": dates,
+                "seasons": seasons,
+                "targets": [t for t in (m.get("targets") or []) if not is_peak_target(t)],
+                "output_types": list(m.get("output_types") or ["quantile"]),
+                "extra_task_ids": list(m.get("extra_task_ids") or []),
+                "has_samples": bool(m.get("has_samples", False)),
+                "has_pmf": bool(m.get("has_pmf", False)),
+                "from_samples": bool(m.get("from_samples", False)),
+                "peak_targets": list(m.get("peak_targets") or []),
+                "peak_dates": list(m.get("peak_dates") or []),
+                "warnings": list(m.get("warnings") or []),
+                "family": self.infer_model_family(mid),
+                "min_date": dates[0] if dates else None,
+                "max_date": dates[-1] if dates else None,
+            }
+        return out
+
+    def _attach_synthetic_models(self, base_models: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+        """Attach the active caller's dynamic or saved synthetic ensembles without mutating `base_models`."""
+        if base_models is None:
+            return {}
+        if not hasattr(self, "ensemble_mgr"):
+            return base_models
+        ensembles = self.ensemble_mgr.list_ensembles()
+        if not ensembles:
+            return base_models
+        cal = self.get_calendar()
+        out = dict(base_models)
+        for ens in ensembles:
+            eid = ens["id"]
+            comp_models = (
+                (ens.get("state_models", []) + ens.get("national_models", []))
+                if ens.get("spatial_split")
+                else ens.get("models", [])
+            )
+            ens_dates_set = set()
+            ens_targets_set = set()
+            for c_mid in comp_models:
+                if c_mid in out:
+                    ens_dates_set.update(out[c_mid].get("dates", []))
+                    ens_targets_set.update(out[c_mid].get("targets", []))
+            ens_dates = sorted(list(ens_dates_set), reverse=True)
+            seasons = sorted(list(set(cal.season_for_date(d) for d in ens_dates)), reverse=True)
+            out[eid] = {
+                "id": eid,
+                "raw_name": eid,
+                "name": ens.get("name", eid),
+                "display_name": f"{ens.get('name', eid)} [SYNTHETIC]",
+                "is_local": True,
+                "is_synthetic": True,
+                "is_ephemeral": True,
+                "source": "synthetic",
+                "synthetic_config": ens,
+                "path": str(self.ensemble_mgr.synthetic_dir / eid) if ens.get("is_saved") else "",
+                "count": len(ens_dates),
+                "dates": ens_dates,
+                "seasons": seasons,
+                "targets": sorted(list(ens_targets_set)) if ens_targets_set else [],
+                "output_types": ["quantile"],
+                "extra_task_ids": [],
+                "has_samples": False,
+                "has_pmf": False,
+                "from_samples": False,
+                "family": "Synthetic Ensemble",
+                "min_date": ens_dates[-1] if ens_dates else None,
+                "max_date": ens_dates[0] if ens_dates else None,
+            }
+        return out
+
     def _resolve_model_id_and_local(self, model_id: str) -> Tuple[str, bool]:
-        """Resolve model ID and whether it is a local run, handling 'local:' namespace."""
-        # scan_models() is a TTL-memoized signature check on the hot path, so a stale inventory refreshes
+        """Resolve model ID and whether it is a local run, validating against known models or safe segments."""
         models = self.scan_models()
         if model_id in models:
             info = models[model_id]
             return info.get("raw_name", model_id), info.get("is_local", False)
-        if model_id.startswith("local:"):
-            return model_id[6:], True
-        return model_id, False
+        is_loc = model_id.startswith("local:")
+        candidate = model_id[6:] if is_loc else model_id
+        try:
+            safe = validate_safe_model_segment(candidate)
+            return safe, is_loc
+        except ValueError:
+            return "", is_loc
 
     @staticmethod
     def infer_model_family(model_id: str, meta: Optional[Dict[str, Any]] = None) -> str:
@@ -1544,6 +1627,14 @@ class SandboxDataLoader:
         self, model_id: str, reference_date: str, as_polars: bool = True
     ) -> Optional[pl.DataFrame]:
         """Load single forecast for a given model and date via Parquet cache, Synthetic engine, or CSV."""
+        try:
+            reference_date = validate_iso_date_str(reference_date)
+        except ValueError:
+            return None
+        models = self.scan_models()
+        if model_id not in models:
+            return None
+
         if hasattr(self, "ensemble_mgr") and self.ensemble_mgr.get_config(model_id):
             df = self.ensemble_mgr.get_forecasts(model_id, dates=[reference_date])
             if df is not None and not df.is_empty():
@@ -1553,6 +1644,8 @@ class SandboxDataLoader:
             return None
 
         raw_id, is_local = self._resolve_model_id_and_local(model_id)
+        if not raw_id:
+            return None
         lf = self.cache_mgr.scan_model(raw_id, is_local=is_local)
 
         if lf is not None:
@@ -1621,7 +1714,7 @@ class SandboxDataLoader:
     ) -> Optional[pl.DataFrame]:
         """Load and concatenate forecasts for a model across specified dates via fast Parquet cache or Synthetic engine."""
         models = self.scan_models()
-        if model_id not in models and not model_id.startswith("local:"):
+        if model_id not in models:
             return None
 
         if hasattr(self, "ensemble_mgr") and self.ensemble_mgr.get_config(model_id):
@@ -1670,15 +1763,17 @@ class SandboxDataLoader:
         return pl.concat(dfs, how="diagonal")
 
     def register_synthetic_ensemble(self, config: SyntheticEnsembleConfig) -> SyntheticEnsembleConfig:
-        """Register a new synthetic ensemble and invalidate model cache."""
+        """Register a new synthetic ensemble and invalidate local model cache when un-scoped."""
         res = self.ensemble_mgr.register_ensemble(config)
-        self._drop_models_cache()
+        if current_ensemble_owner() is None:
+            self._drop_models_cache()
         return res
 
     def remove_synthetic_ensemble(self, ensemble_id: str) -> bool:
-        """Remove a session or persisted ensemble and invalidate model cache."""
+        """Remove a session or persisted ensemble and invalidate local model cache when un-scoped."""
         res = self.ensemble_mgr.remove_ensemble(ensemble_id)
-        self._drop_models_cache()
+        if current_ensemble_owner() is None:
+            self._drop_models_cache()
         return res
 
     def save_synthetic_ensemble(self, ensemble_id: str) -> Dict[str, Any]:
@@ -2053,7 +2148,11 @@ class SandboxDataLoader:
         Extract quantile fan data for plotting using fast Polars query:
         Returns target_end_dates, horizons, median, and 95%/80%/50% prediction intervals.
         """
+        if model_id not in self.scan_models():
+            return None
         raw_id, is_local = self._resolve_model_id_and_local(model_id)
+        if not raw_id:
+            return None
         lf = self.cache_mgr.scan_model(raw_id, is_local=is_local)
 
         if lf is None:
@@ -2202,11 +2301,16 @@ class SandboxDataLoader:
         extra_cols = sorted(self.config.get_extra_task_ids(target).keys())
         core_req = ["target", "reference_date", "location", "horizon", "target_end_date", "output_type", "output_type_id", "value"]
 
+        known_models = self.scan_models()
         lazy_mids: List[str] = []
         lazy_queries: List[pl.LazyFrame] = []
         fallback_mids: List[str] = []
         for mid in model_ids:
+            if mid not in known_models:
+                continue
             raw_mid, is_loc = self._resolve_model_id_and_local(mid)
+            if not raw_mid:
+                continue
             lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc)
             if lf_m is None:
                 fallback_mids.append(mid)
@@ -2628,11 +2732,13 @@ class SandboxDataLoader:
                                 "name": abbr_to_name.get(abbr, abbr),
                             }
             else:
-                raw_mid, is_loc = self._resolve_model_id_and_local(model_id)
-                lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc)
-                if lf_m is None and all_models_meta.get(model_id, {}).get("is_synthetic") and scope_dates:
-                    df_syn = self.load_combined_forecasts(model_id, dates=scope_dates, as_polars=True)
-                    lf_m = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
+                lf_m = None
+                if model_id in all_models_meta:
+                    raw_mid, is_loc = self._resolve_model_id_and_local(model_id)
+                    lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc) if raw_mid else None
+                    if lf_m is None and all_models_meta.get(model_id, {}).get("is_synthetic") and scope_dates:
+                        df_syn = self.load_combined_forecasts(model_id, dates=scope_dates, as_polars=True)
+                        lf_m = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
                 df_o_map = _oracle_value_map(oracle_full, target, locations=target_locs)
 
                 if lf_m is not None:
@@ -2746,12 +2852,13 @@ class SandboxDataLoader:
             ref_date = reference_date or (scope_dates[-1] if scope_dates else (self.get_available_dates(target)[-1] if self.get_available_dates(target) else ""))
             def_base = self.config.get_default_baseline(list(all_models_meta.keys()), target=target)
             m_target = model_id or (model_ids[0] if model_ids else (def_base or (next(iter(all_models_meta.keys()), ""))))
-            raw_mid, is_loc = self._resolve_model_id_and_local(m_target)
-
-            lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc)
-            if lf_m is None and all_models_meta.get(m_target, {}).get("is_synthetic") and ref_date:
-                df_syn = self.load_combined_forecasts(m_target, dates=[ref_date], as_polars=True)
-                lf_m = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
+            lf_m = None
+            if m_target in all_models_meta:
+                raw_mid, is_loc = self._resolve_model_id_and_local(m_target)
+                lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc) if raw_mid else None
+                if lf_m is None and all_models_meta.get(m_target, {}).get("is_synthetic") and ref_date:
+                    df_syn = self.load_combined_forecasts(m_target, dates=[ref_date], as_polars=True)
+                    lf_m = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
 
             def _resolve_h_cols(df_sub: Optional[pl.DataFrame]) -> List[int]:
                 if horizons:
@@ -2886,15 +2993,17 @@ class SandboxDataLoader:
         elif mode == "date_h":
             def_base = self.config.get_default_baseline(list(all_models_meta.keys()), target=target)
             m_target = model_id or (model_ids[0] if model_ids else (def_base or next(iter(all_models_meta.keys()), "")))
-            raw_mid, is_loc = self._resolve_model_id_and_local(m_target)
             fips = state_items[0][1] if state_items else "US"
             abbr = state_items[0][0] if state_items else "US"
             pop = abbr_to_pop.get(abbr, 1) if state_items else 1
 
-            lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc)
-            if lf_m is None and all_models_meta.get(m_target, {}).get("is_synthetic") and scope_dates:
-                df_syn = self.load_combined_forecasts(m_target, dates=scope_dates, as_polars=True)
-                lf_m = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
+            lf_m = None
+            if m_target in all_models_meta:
+                raw_mid, is_loc = self._resolve_model_id_and_local(m_target)
+                lf_m = self.cache_mgr.scan_model(raw_mid, is_local=is_loc) if raw_mid else None
+                if lf_m is None and all_models_meta.get(m_target, {}).get("is_synthetic") and scope_dates:
+                    df_syn = self.load_combined_forecasts(m_target, dates=scope_dates, as_polars=True)
+                    lf_m = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
 
             oracle_full = self.get_oracle(as_polars=True)
             df_o_map_ted = {
@@ -3028,8 +3137,10 @@ class SandboxDataLoader:
                 fallback_mids = [mid for mid in cand_mids if mid not in prescored]
                 if fallback_mids:
                     def _score_hm_fallback(mid: str) -> Optional[pl.DataFrame]:
+                        if mid not in all_models_meta:
+                            return None
                         raw_id, is_loc = self._resolve_model_id_and_local(mid)
-                        lf = self.cache_mgr.scan_model(raw_id, is_local=is_loc)
+                        lf = self.cache_mgr.scan_model(raw_id, is_local=is_loc) if raw_id else None
                         if lf is None and all_models_meta.get(mid, {}).get("is_synthetic") and scope_dates:
                             df_syn = self.load_combined_forecasts(mid, dates=scope_dates, as_polars=True)
                             lf = df_syn.lazy() if df_syn is not None and not df_syn.is_empty() else None
@@ -3757,8 +3868,9 @@ class SandboxDataLoader:
             return {s: list(ds) for s, ds in raw.items()}
 
         all_models = self.scan_models()
+        has_overlay = current_overlay().has_models
         sig = (self._tasks_mtime, self._models_cache_mtime, self._truth_sig())
-        if self._hub_seasons_cache is not None and self._hub_seasons_sig == sig:
+        if not has_overlay and self._hub_seasons_cache is not None and self._hub_seasons_sig == sig:
             return {s: list(ds) for s, ds in self._hub_seasons_cache.items()}
 
         forecast_dates: Set[str] = set()
@@ -3778,8 +3890,9 @@ class SandboxDataLoader:
                 if kept:
                     filtered[s] = kept
 
-        self._hub_seasons_cache = filtered
-        self._hub_seasons_sig = sig
+        if not has_overlay:
+            self._hub_seasons_cache = filtered
+            self._hub_seasons_sig = sig
         return {s: list(ds) for s, ds in filtered.items()}
 
     def get_all_seasons(self) -> List[str]:
@@ -3923,41 +4036,138 @@ class SandboxDataLoader:
             return _flu_season_for_date_str(date_str)  # pure function of the string: memoized
         return _flu_season_for_date(date_str)
 
+    def _normalize_parsed_metadata(
+        self,
+        raw_text: str,
+        *,
+        team_name_default: Optional[str],
+        team_abbr_default: Optional[str],
+        model_name_default: Optional[str],
+        model_abbr_default: str,
+        extra_defaults: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Parse and normalize a Hubverse model-metadata YAML/JSON mapping."""
+        data = self._parse_simple_yaml(raw_text)
+        data["has_metadata_file"] = True
+        if team_name_default is not None:
+            data.setdefault("team_name", team_name_default)
+        if team_abbr_default is not None:
+            data.setdefault("team_abbr", team_abbr_default)
+        if model_name_default is not None:
+            data.setdefault("model_name", model_name_default)
+        data.setdefault("model_abbr", model_abbr_default)
+        if extra_defaults:
+            for k, v in extra_defaults.items():
+                data.setdefault(k, v)
+        data.setdefault("model_contributors", [])
+        data.setdefault("designated_model", False)
+        data.setdefault("ensemble_of_models", False)
+        data.setdefault("ensemble_of_hub_models", False)
+        for key in ("methods", "methods_long", "data_inputs", "team_name", "model_name", "license"):
+            if isinstance(data.get(key), str):
+                data[key] = data[key].strip()
+        return data
+
+    def save_model_metadata(self, model_id: str, raw_text: str) -> Optional[Dict[str, Any]]:
+        """
+        Validate and save/replace YAML metadata for a writable local/repo model on this hub,
+        returning the refreshed `get_model_details()` dossier or None if not writable.
+        """
+        validate_metadata_yaml_text(raw_text)
+        models = self.scan_models()
+        m_info = models.get(model_id)
+        if m_info is None or m_info.get("source") not in ("repo", "local"):
+            return None
+        raw_id, _ = self._resolve_model_id_and_local(model_id)
+        safe_stem = validate_safe_model_segment(raw_id)
+        meta_dir = self.model_metadata_dir.resolve()
+        meta_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target_yml = (meta_dir / f"{safe_stem}.yml").resolve()
+        if target_yml.parent != meta_dir:
+            raise ValueError("Invalid metadata path")
+        _atomic_write_text_core(target_yml, raw_text)
+        self._model_metadata_cache.pop(raw_id, None)
+        return self.get_model_details(model_id)
+
     def get_model_metadata(self, model_id: str) -> Dict[str, Any]:
         """
         Load metadata YAML for model from model-metadata/<model_id>.yml.
-        If file is missing (e.g. local experimental model), generate clean inferred metadata.
+        If file is missing, return neutral empty metadata for uploaded models or inferred metadata for local/repo models.
         """
+        overlay = current_overlay()
+        u_ent = overlay.get(model_id)
+        if u_ent is not None:
+            yaml_path = overlay.metadata_path(u_ent.model_id)
+            team_part, sep, abbr_part = u_ent.model_id.partition("-")
+            if not sep:
+                team_part, abbr_part = "", u_ent.model_id
+            if yaml_path is not None:
+                try:
+                    raw_text = yaml_path.read_text(encoding="utf-8-sig")
+                    return self._normalize_parsed_metadata(
+                        raw_text,
+                        team_name_default=team_part or None,
+                        team_abbr_default=team_part or None,
+                        model_name_default=None,
+                        model_abbr_default=abbr_part,
+                    )
+                except Exception as exc:
+                    logger.warning("Error reading uploaded metadata for %s: %s", u_ent.model_id, exc)
+            return {
+                "has_metadata_file": False,
+                "team_name": team_part or None,
+                "team_abbr": team_part or None,
+                "model_name": None,
+                "model_abbr": abbr_part,
+                "model_version": None,
+                "model_contributors": [],
+                "license": None,
+                "website_url": None,
+                "designated_model": False,
+                "methods": None,
+                "data_inputs": None,
+                "methods_long": None,
+                "ensemble_of_models": False,
+                "ensemble_of_hub_models": False,
+            }
+
+        models = self.scan_models()
+        known_entry = models.get(model_id)
         raw_id, _ = self._resolve_model_id_and_local(model_id)
-        merged = self.cache_mgr.merged_key(raw_id)
-        hub = self.cache_mgr.hub_key(raw_id)
-        if merged is not None:
-            m_hub, m_name = merged
-            candidates = [
-                self.model_metadata_dir / f"{m_name}.yml",
-                self.model_metadata_dir / f"{m_name}.yaml",
-                self.remote_store.metadata_path(m_hub, m_name),
-            ]
-            model_id = m_name
-        elif hub is not None:
-            # Hub models read the YAML copied from the hub's model-metadata/ folder (fallback local repo copy)
-            candidates = [
-                self.remote_store.metadata_path(*hub),
-                self.model_metadata_dir / f"{hub[1]}.yml",
-                self.model_metadata_dir / f"{hub[1]}.yaml",
-            ]
-            model_id = hub[1]
-        else:
-            candidates = [
-                self.model_metadata_dir / f"{raw_id}.yml",
-                self.model_metadata_dir / f"{raw_id}.yaml",
-                self.model_metadata_dir / f"{model_id}.yml",
-                self.model_metadata_dir / f"{model_id}.yaml",
-            ]
+        candidates: List[Path] = []
+        if known_entry is not None and raw_id:
+            merged = self.cache_mgr.merged_key(raw_id)
+            hub = self.cache_mgr.hub_key(raw_id)
+            if merged is not None:
+                m_hub, m_name = merged
+                candidates = [
+                    self.model_metadata_dir / f"{m_name}.yml",
+                    self.model_metadata_dir / f"{m_name}.yaml",
+                    self.remote_store.metadata_path(m_hub, m_name),
+                ]
+                model_id = m_name
+            elif hub is not None:
+                candidates = [
+                    self.remote_store.metadata_path(*hub),
+                    self.model_metadata_dir / f"{hub[1]}.yml",
+                    self.model_metadata_dir / f"{hub[1]}.yaml",
+                ]
+                model_id = hub[1]
+            else:
+                meta_dir_res = self.model_metadata_dir.resolve()
+                for stem in (raw_id, model_id):
+                    try:
+                        s_seg = validate_safe_model_segment(stem)
+                    except ValueError:
+                        continue
+                    for ext in (".yml", ".yaml"):
+                        cand = (meta_dir_res / f"{s_seg}{ext}").resolve()
+                        if cand.parent == meta_dir_res:
+                            candidates.append(cand)
         meta_file = next((c for c in candidates if c.exists()), None)
 
+        file_sig: Optional[Tuple[int, int]] = None
         if meta_file is not None:
-            file_sig: Optional[Tuple[int, int]] = None
             try:
                 st_meta = meta_file.stat()
                 file_sig = (st_meta.st_mtime_ns, st_meta.st_size)
@@ -3969,42 +4179,36 @@ class SandboxDataLoader:
                     return dict(cached_entry[2])
                 meta_file = None  # known oversized (already warned once): use inferred metadata below
             elif file_sig is not None and file_sig[1] > 65536:
-                # Cache the rejection too, so listings don't re-read or re-warn until the file changes
-                logger.warning("Skipping oversized model metadata file %s (%d bytes)", meta_file, file_sig[1])
+                logger.warning("Skipping oversized model metadata file %s (%d bytes)", meta_file.name, file_sig[1])
                 self._model_metadata_cache[raw_id] = (meta_file, file_sig, None)
                 meta_file = None
 
         if meta_file is not None:
             try:
                 raw_text = meta_file.read_text(encoding="utf-8-sig")
-                data = self._parse_simple_yaml(raw_text)
-
-                data["has_metadata_file"] = True
-                data.setdefault("team_name", model_id.split("-")[0] if "-" in model_id else "Research Team")
-                data.setdefault("team_abbr", model_id.split("-")[0] if "-" in model_id else "Team")
-                data.setdefault("model_name", model_id.split("-", 1)[1].replace("_", " ").title() if "-" in model_id else model_id)
-                data.setdefault("model_abbr", model_id.split("-", 1)[1] if "-" in model_id else model_id)
-                data.setdefault("model_version", "1.0")
-                data.setdefault("model_contributors", [])
-                data.setdefault("license", "CC-BY-4.0")
-                data.setdefault("website_url", None)
-                data.setdefault("designated_model", False)
-                data.setdefault("methods", "Statistical time-series forecast model.")
-                data.setdefault("data_inputs", "Weekly incident flu hospitalizations.")
+                data = self._normalize_parsed_metadata(
+                    raw_text,
+                    team_name_default=model_id.split("-")[0] if "-" in model_id else "Research Team",
+                    team_abbr_default=model_id.split("-")[0] if "-" in model_id else "Team",
+                    model_name_default=model_id.split("-", 1)[1].replace("_", " ").title() if "-" in model_id else model_id,
+                    model_abbr_default=model_id.split("-", 1)[1] if "-" in model_id else model_id,
+                    extra_defaults={
+                        "model_version": "1.0",
+                        "license": "CC-BY-4.0",
+                        "website_url": None,
+                        "methods": "Statistical time-series forecast model.",
+                        "data_inputs": "Weekly incident flu hospitalizations.",
+                    },
+                )
                 data.setdefault("methods_long", data.get("methods", ""))
-                data.setdefault("ensemble_of_models", False)
-                data.setdefault("ensemble_of_hub_models", False)
-                for key in ["methods", "methods_long", "data_inputs", "team_name", "model_name", "license"]:
-                    if isinstance(data.get(key), str):
-                        data[key] = data[key].strip()
                 if file_sig is not None:
                     self._model_metadata_cache[raw_id] = (meta_file, file_sig, dict(data))
                 return data
             except Exception as exc:
-                logger.warning("Error parsing %s: %s", meta_file, exc)
+                logger.warning("Error parsing %s: %s", meta_file.name, exc)
 
         # Fallback inferred metadata for models lacking a YAML file
-        is_local = (self.local_output_dir / model_id).exists()
+        is_local = known_entry is not None and bool(known_entry.get("is_local", False))
         team = model_id.split("-")[0] if "-" in model_id else "Local"
         name = model_id.split("-", 1)[1] if "-" in model_id else model_id
         return {
@@ -4046,6 +4250,8 @@ class SandboxDataLoader:
         raw_id, is_local = self._resolve_model_id_and_local(model_id)
         if m_info.get("is_synthetic") and hasattr(self, "ensemble_mgr"):
             cfg = self.ensemble_mgr.get_config(model_id)
+            if cfg is None:
+                return None
             comp_models = (cfg.state_models + cfg.national_models) if cfg.spatial_split else cfg.models
             meta = {
                 "team_name": "Synthetic Studio",
@@ -4080,20 +4286,25 @@ class SandboxDataLoader:
             })
 
         # Calculate filesystem disk footprint
-        if m_info.get("source") == "hub":
-            m_dir = Path(m_info["path"])
-        else:
-            m_dir = (self.local_output_dir if is_local else self.model_output_dir) / raw_id
         total_files = 0
         total_disk_bytes = 0
-        if m_dir.exists() and m_dir.is_dir():
-            for f in m_dir.iterdir():
-                if f.is_file() and (f.suffix == ".csv" or f.suffix == ".parquet"):
-                    total_files += 1
-                    try:
-                        total_disk_bytes += f.stat().st_size
-                    except Exception:
-                        pass
+        if m_info.get("source") == "uploaded":
+            u_ent = current_overlay().get(model_id)
+            total_files = m_info.get("count", len(dates))
+            total_disk_bytes = int(u_ent.bytes) if u_ent is not None else 0
+        else:
+            if m_info.get("source") == "hub":
+                m_dir = Path(m_info["path"])
+            else:
+                m_dir = (self.local_output_dir if is_local else self.model_output_dir) / raw_id
+            if m_dir.exists() and m_dir.is_dir():
+                for f in m_dir.iterdir():
+                    if f.is_file() and (f.suffix == ".csv" or f.suffix == ".parquet"):
+                        total_files += 1
+                        try:
+                            total_disk_bytes += f.stat().st_size
+                        except Exception:
+                            pass
 
         if total_disk_bytes >= 1024 * 1024 * 1024:
             total_disk_human = f"{total_disk_bytes / (1024 * 1024 * 1024):.1f} GB"
@@ -4125,7 +4336,7 @@ class SandboxDataLoader:
         }
         # Season peak forecasts submitted alongside the weekly targets (kept in a separate table)
         if not m_info.get("is_synthetic"):
-            if m_info.get("source") == "hub":
+            if m_info.get("source") in ("hub", "uploaded"):
                 peak_targets, peak_dates = m_info.get("peak_targets", []), m_info.get("peak_dates", [])
             else:
                 base = self.config.get_default_target()
@@ -4133,9 +4344,11 @@ class SandboxDataLoader:
                 peak_targets = sorted(self.peaks.targets(base).values()) if peak_dates else []
             specs["peak_targets"] = peak_targets
             specs["peak_rounds"] = len(peak_dates)
-            specs["peak_latest"] = peak_dates[-1] if peak_dates else None
+            specs["peak_latest"] = max(peak_dates) if peak_dates else None
         if m_info.get("is_synthetic") and hasattr(self, "ensemble_mgr"):
             cfg = self.ensemble_mgr.get_config(model_id)
+            if cfg is None:
+                return None
             comp_models = (cfg.state_models + cfg.national_models) if cfg.spatial_split else cfg.models
             specs.update({
                 "is_synthetic": True,
@@ -4241,6 +4454,11 @@ class SandboxDataLoader:
             "designated": m_info.get("designated", meta.get("designated_model", False)),
             "is_local": is_local,
             "is_synthetic": m_info.get("is_synthetic", False),
+            "is_uploaded": bool(m_info.get("is_uploaded", False)),
+            "can_edit_metadata": bool(m_info.get("is_uploaded", False)),
+            "uploaded_tier": m_info.get("uploaded_tier"),
+            "ttl_seconds_remaining": m_info.get("ttl_seconds_remaining"),
+            "upload_warnings": list(m_info.get("warnings") or []),
             "synthetic_config": m_info.get("synthetic_config"),
             "family": m_info.get("family", "Unknown"),
             "forecasts_count": m_info.get("count", 0),

@@ -76,7 +76,7 @@ class TestPhase3Backend(unittest.TestCase):
         ctx = mgr.get_context(None)
         cfg = ctx.config
 
-        # Without explicit config: never suggest 'flusion'/'prod' heuristically; select only ensembles (<=2)
+        # Without explicit config: canonical hub ensemble (derived from Hub-baseline prefix) wins over team ensembles
         recs = cfg.get_recommended_models(
             available_models=["UMass-flusion", "CMU-prod", "Hub-ensemble", "Alt-ensemble", "Third-ensemble", "Hub-baseline"],
             model_meta={
@@ -88,10 +88,45 @@ class TestPhase3Backend(unittest.TestCase):
                 "Hub-baseline": {"ensemble": False, "baseline_model": True},
             },
         )
-        self.assertEqual(recs, ["Alt-ensemble", "Hub-ensemble"])
+        self.assertEqual(recs, ["Hub-ensemble"])
         self.assertNotIn("UMass-flusion", recs)
         self.assertNotIn("CMU-prod", recs)
         self.assertNotIn("Hub-baseline", recs)
+
+        # FluSight-like catalog: FluSight-ensemble beats shorter team ensembles & secondary judge ensemble
+        flusight_recs = cfg.get_recommended_models(
+            available_models=["CU-ensemble", "UVAFluX-Ensemble", "FluSight-HJudge_ensemble", "FluSight-ensemble", "FluSight-baseline"],
+            model_meta={
+                "CU-ensemble": {"ensemble": True, "designated": True},
+                "UVAFluX-Ensemble": {"ensemble": True, "designated": True},
+                "FluSight-HJudge_ensemble": {"ensemble": True, "designated": False},
+                "FluSight-ensemble": {"ensemble": True, "designated": False},
+                "FluSight-baseline": {"baseline_model": True},
+            },
+            baseline="FluSight-baseline",
+        )
+        self.assertEqual(flusight_recs, ["FluSight-ensemble"])
+
+        # Metadata ensemble_of_hub_models=True selects non-standard official hub ensemble names
+        yaml_recs = cfg.get_recommended_models(
+            available_models=["TeamA-ensemble", "AI4Casting_Hub-Simple_Ens"],
+            model_meta={
+                "TeamA-ensemble": {"ensemble": True, "ensemble_of_hub_models": False},
+                "AI4Casting_Hub-Simple_Ens": {"ensemble": True, "ensemble_of_hub_models": True},
+            },
+        )
+        self.assertEqual(yaml_recs, ["AI4Casting_Hub-Simple_Ens"])
+
+        # Without any hub ensemble or hub baseline prefix, up to 2 individual-team ensembles are returned
+        team_only = cfg.get_recommended_models(
+            available_models=["TeamB-ensemble", "TeamA-ensemble", "TeamC-ensemble"],
+            model_meta={
+                "TeamB-ensemble": {"ensemble": True},
+                "TeamA-ensemble": {"ensemble": True},
+                "TeamC-ensemble": {"ensemble": True},
+            },
+        )
+        self.assertEqual(team_only, ["TeamA-ensemble", "TeamB-ensemble"])
 
         # When no ensembles exist at all, return empty list (never inject fake defaults)
         no_ens = cfg.get_recommended_models(

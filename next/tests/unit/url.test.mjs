@@ -20,12 +20,14 @@ const base = { ...D, outcome: true };
 const state = (patch) => ({ ...base, ...patch });
 const roundTrip = (s) => ({ ...base, ...parseUrl(writeUrl(s, manifest), manifest) });
 
-test("defaults: manifest target, US, latest round, first three recommended without the baseline", () => {
+test("defaults: manifest target, US, latest round, first three recommended without the baseline, As reported on", () => {
   assert.equal(D.target, "wk inc flu hosp");
   assert.equal(D.location, "US");
   assert.equal(D.date, "2025-12-27");
   assert.deepEqual(D.sel.selected, ["UMass-flusion", "UMass-gbqr", "CMU-ar"]);
+  assert.equal(D.sel.baseline, false);
   assert.deepEqual(D.levels, [0.95]);
+  assert.deepEqual(D.layers, ["asof"]);
 });
 
 test("default date: the latest round a selected model forecast, else any model's, else the latest", () => {
@@ -48,12 +50,12 @@ test("a default view has a clean URL", () => {
 });
 
 test("round trips every key", () => {
-  let sel = create({ selected: ["X-a", "X-b", "X-c", "X-d", "UMass-ar2", "CMU-ar"], showAll: true, baseline: false });
+  let sel = create({ selected: ["X-a", "X-b", "X-c", "X-d", "UMass-ar2", "CMU-ar"], showAll: true, baseline: true });
   sel = chart(sel, "CMU-ar");          // the queue: X-a comes off, CMU-ar takes slot 0
   sel = unchart(sel, "X-c");            // a free slot in the middle
-  const s = state({ target: "wk inc flu prop ed visits", location: "56", date: "2025-11-22", sel, levels: [0.8, 0.5], rulers: true, focus: "CMU-ar" });
+  const s = state({ target: "wk inc flu prop ed visits", location: "56", date: "2025-11-22", sel, levels: [0.8, 0.5], rulers: true, focus: "CMU-ar", layers: [] });
   const q = writeUrl(s, manifest);
-  assert.match(q, /^\?target=wk%20inc%20flu%20prop%20ed%20visits&loc=56&date=2025-11-22&models=X-a,X-b,X-c,X-d,UMass-ar2,CMU-ar&chart=CMU-ar,X-b,,X-d,UMass-ar2&all=1&base=0&pi=80,50&rulers=1&focus=CMU-ar$/);
+  assert.match(q, /^\?target=wk%20inc%20flu%20prop%20ed%20visits&loc=56&date=2025-11-22&models=X-a,X-b,X-c,X-d,UMass-ar2,CMU-ar&chart=CMU-ar,X-b,,X-d,UMass-ar2&all=1&base=1&pi=80,50&rulers=1&focus=CMU-ar&lay=none$/);
   const back = roundTrip(s);
   assert.equal(back.target, s.target);
   assert.equal(back.location, "56");
@@ -61,10 +63,11 @@ test("round trips every key", () => {
   assert.deepEqual(back.sel.selected, sel.selected);
   assert.deepEqual(chartedBySlot(back.sel), chartedBySlot(sel));
   assert.equal(back.sel.showAll, true);
-  assert.equal(back.sel.baseline, false);
+  assert.equal(back.sel.baseline, true);
   assert.deepEqual(back.levels, [0.8, 0.5]);
   assert.equal(back.rulers, true);
   assert.equal(back.focus, "CMU-ar");
+  assert.deepEqual(back.layers, []);
   assert.equal(writeUrl(back, manifest), q, "writes the same URL again");
 });
 
@@ -86,8 +89,20 @@ test("an explicitly empty selection is models=none", () => {
 
 test("show all and the baseline switch without a model list apply to the starting selection", () => {
   assert.equal(writeUrl(state({ sel: create({ selected: D.sel.selected, showAll: true }) }), manifest), "?all=1");
+  assert.equal(writeUrl(state({ sel: create({ selected: D.sel.selected, baseline: true }) }), manifest), "?base=1");
+  assert.deepEqual(parseUrl("?all=1&base=1", manifest).selFlags, { showAll: true, baseline: true });
   assert.deepEqual(parseUrl("?all=1&base=0", manifest).selFlags, { showAll: true, baseline: false });
   assert.equal(parseUrl("?all=1", manifest).sel, undefined);
+});
+
+test("layers URL round-trips default (asof), none, and custom combinations", () => {
+  assert.equal(writeUrl(state({ layers: ["asof"] }), manifest), "");
+  assert.equal(writeUrl(state({ layers: [] }), manifest), "?lay=none");
+  assert.deepEqual(parseUrl("?lay=none", manifest).layers, []);
+  assert.equal(writeUrl(state({ layers: ["asof", "seasons"] }), manifest), "?lay=asof,seasons");
+  assert.deepEqual(parseUrl("?lay=asof,seasons", manifest).layers, ["asof", "seasons"]);
+  assert.equal(writeUrl(state({ layers: ["seasons"] }), manifest), "?lay=seasons");
+  assert.deepEqual(parseUrl("?lay=seasons", manifest).layers, ["seasons"]);
 });
 
 test("invalid values are dropped", () => {

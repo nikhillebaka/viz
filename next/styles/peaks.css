@@ -7,10 +7,10 @@
 
 .pe-grid { display: grid; grid-template-columns: var(--pe-cols); column-gap: var(--space-24); align-items: center; }
 .pe-strip-row > .pe-strip { grid-column: 1 / 3; display: block; }
-.pe-strip-row, .pe-cols { margin-bottom: var(--space-4); }
+.pe-strip-row { margin-bottom: var(--space-12); }
 
 /* column headers: sorts, then the axes (observed labels, size ticks) */
-.pe-cols { align-items: end; padding-bottom: var(--space-4); border-bottom: var(--stroke-hairline) solid var(--line-hairline); }
+.pe-cols { align-items: end; margin-bottom: var(--space-6); padding-bottom: var(--space-6); border-bottom: var(--stroke-hairline) solid var(--line-hairline); }
 .pe-hcell { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); min-width: 0; }
 .pe-sort {
   margin: 0 0 0 calc(-1 * var(--space-4)); padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-tag); background: none;
@@ -22,11 +22,11 @@
 .pe-axis, .pe-when, .pe-high { display: block; }
 
 /* the rows */
-.pe-rows { padding-top: var(--space-4); }
-.pe-row { height: var(--space-24); transition: opacity var(--dur-fast) var(--ease-out); }
+.pe-rows { padding-top: var(--space-6); }
+.pe-row { height: var(--space-40); transition: opacity var(--dur-fast) var(--ease-out); }
 .pe-rows.is-hovering .pe-row:not(.is-hover) { opacity: 0.55; }
 .pe-row.is-hover { background-color: var(--fill-hover); }
-.pe-row.is-pool { border-bottom: var(--stroke-hairline) solid var(--line-hairline); }
+.pe-row.is-pool { margin-bottom: var(--space-4); border-bottom: var(--stroke-hairline) solid var(--line-hairline); }
 .pe-row.is-pool .pe-label { color: var(--ink-secondary); }
 
 .pe-name {
@@ -62,16 +62,16 @@ button.pe-name:hover, .pe-row.is-focus .pe-name { color: var(--ink-primary); }
 .pe-none { margin: var(--space-12) 0 0; }
 
 /* below: season skill beside the peak map */
-.pe-lower { display: flex; gap: var(--space-56); align-items: flex-start; margin-top: var(--space-40); }
+.pe-lower { display: flex; gap: var(--space-40); align-items: flex-start; margin-top: var(--space-56); }
 .pe-skill-col { flex: 1 1 0; min-width: 0; overflow-x: auto; }
 .pe-map-col { flex: none; }
-.pe-subhead { display: flex; align-items: baseline; gap: var(--space-8); margin: 0 0 var(--space-8); }
+.pe-subhead { display: flex; align-items: baseline; gap: var(--space-8); margin: 0 0 var(--space-12); }
 .pe-subtitle { font-size: var(--text-micro); font-weight: var(--weight-medium); color: var(--ink-tertiary); }
 .pe-subline { flex: none; font-size: var(--text-micro); }
-.pe-map { --tile: 46px; }
+.pe-map { --tile: 48px; }
 .pe-map .mp-tile { padding: var(--space-4); }
 /* "Model" has no axis under it: lift it to the other sorts' line */
-.pe-cols > .pe-hcell:first-child { padding-bottom: calc(var(--space-16) + var(--space-2)); }
+.pe-cols > .pe-hcell:first-child { padding-bottom: calc(var(--space-20) + var(--space-2)); }
 
 /* the peak map's legend: a ramp, its ends named, the median marked */
 .pe-key:has(.pe-key-ramp) { display: flex; align-items: center; gap: var(--space-8); padding-bottom: var(--space-20); }
@@ -82,10 +82,11 @@ button.pe-name:hover, .pe-row.is-focus .pe-name { color: var(--ink-primary); }
 
 /* Season skill sits beside the peak map: past the map's height it scrolls inside, its header held */
 .pe-skill-scroll {
-  max-height: calc(var(--space-56) * 8); overflow-y: auto; overscroll-behavior: contain;
+  max-height: calc(var(--space-56) * 10); overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: var(--ink-faint) transparent;
 }
 .pe-skill-scroll thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-paper); }
+.pe-skill .v-table td { padding-block: var(--space-8); }
 
 @media (max-width: 1080px) {
   .pe-fig { overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; scrollbar-color: var(--ink-faint) transparent; }

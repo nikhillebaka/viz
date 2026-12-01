@@ -11,7 +11,7 @@ cd deploy
 docker compose up --build
 ```
 
-Open `http://localhost:8501`. By default, `web` mode auto-syncs all built-in public Hubverse hubs in the background and exposes `/healthz`, `/readyz`, and browser whole-hub folder upload (30-minute private sessions).
+Open `http://localhost:8501`. By default, `web` mode auto-syncs all built-in public Hubverse hubs in the background and exposes `/healthz`, `/readyz`, single-model uploads (forecast files or model folders with optional `.yml` metadata), and browser whole-hub folder uploads (30-minute private sessions).
 
 To test a signed-in identity locally without a reverse proxy (`VIZ_ALLOW_DEV_USER=1` is required and is ignored whenever `VIZ_TRUST_PROXY_AUTH=1`; compose binds to `127.0.0.1` only):
 
@@ -26,8 +26,8 @@ VIZ_ALLOW_DEV_USER=1 VIZ_DEV_USER=researcher@umass.edu docker compose up
 Reference manifests live under [deploy/k8s/](../deploy/k8s/):
 
 - [pvc.yaml](../deploy/k8s/pvc.yaml): persistent storage (`/data`) for synced public hubs, Parquet caches, briefing feeds, surveillance data, and saved user hubs.
-- [deployment.yaml](../deploy/k8s/deployment.yaml): non-root (`10001:10001`), `readOnlyRootFilesystem: true`, a `4Gi` `emptyDir` scratch volume at `/tmp/viz-ephem` (above the 2 GiB temporary-upload budget, which also counts in-flight uploads), liveness (`/healthz`) and readiness (`/readyz`) probes. GHCR packages are private by default: make the package public or add the commented `imagePullSecrets`.
-- [service.yaml](../deploy/k8s/service.yaml) and [ingress.yaml](../deploy/k8s/ingress.yaml): TLS, `proxy-body-size: 105m` (request buffering left on, so nginx absorbs slow uploads), the public oauth2-proxy routes, and the separate auth-gated `/auth/login` Ingress described below.
+- [deployment.yaml](../deploy/k8s/deployment.yaml): non-root (`10001:10001`), `readOnlyRootFilesystem: true`, an `8Gi` `emptyDir` scratch volume at `/tmp/viz-ephem` (above the 2 GiB temporary-upload budget plus concurrent in-flight extractions before compaction), liveness (`/healthz`) and readiness (`/readyz`) probes. GHCR packages are private by default: make the package public or add the commented `imagePullSecrets`.
+- [service.yaml](../deploy/k8s/service.yaml) and [ingress.yaml](../deploy/k8s/ingress.yaml): TLS, `proxy-body-size: 260m` (request buffering left on, so nginx absorbs slow uploads), `240s` proxy timeouts for large CSV compaction, the public oauth2-proxy routes, and the separate auth-gated `/auth/login` Ingress described below.
 - [networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml): only the ingress controller may connect to port `8501`. **Check how your controller runs before applying it** (namespace, and whether it uses `hostNetwork`); the file lists the variants, and the wrong selector blocks all traffic.
 - [oauth2-proxy.example.yaml](../deploy/k8s/oauth2-proxy.example.yaml): optional sign-in (OIDC such as UMass/CILogon, or GitHub).
 
@@ -44,7 +44,7 @@ ingress-nginx `auth-url` cannot make sign-in optional: it either blocks anonymou
 1. The main Ingress serves the app with no auth, plus only oauth2-proxy's `/oauth2/start`, `/oauth2/callback` and `/oauth2/sign_out`. Anyone can browse public hubs and make temporary uploads. **Never expose `/oauth2/auth` publicly:** its response carries `X-Viz-Proxy-Secret`, so a signed-in user could read the secret and forge any identity. nginx reaches it over the cluster-internal Service only.
 2. A second Ingress routes only `GET /auth/login` through oauth2-proxy (`auth-url`). On success, oauth2-proxy's auth response carries the user's identity **and** `X-Viz-Proxy-Secret` (injected from the shared Secret via `injectResponseHeaders`); nginx copies them onto the request, overwriting anything the client sent.
 3. The app checks the secret in constant time, then sets a signed `viz_user` cookie (HMAC-SHA256 keyed from `VIZ_PROXY_SECRET`, `HttpOnly; SameSite=Lax; Secure` over HTTPS, `VIZ_USER_SESSION_HOURS` lifetime) and redirects back. Every other path identifies the user by that cookie.
-4. `/auth/logout` clears the cookie and redirects to `VIZ_SSO_LOGOUT_URL` (oauth2-proxy's `/oauth2/sign_out`).
+4. `POST /auth/logout` clears the cookie and redirects to `VIZ_SSO_LOGOUT_URL` (oauth2-proxy's `/oauth2/sign_out`). `GET /auth/logout` returns `405 Method Not Allowed` in web mode to prevent logout CSRF.
 
 Identity headers on any other path are ignored unless they carry the secret, which only oauth2-proxy's authenticated responses contain. No nginx `configuration-snippet` is needed (snippets are disabled by default on ingress-nginx ≥ 1.9).
 
@@ -76,9 +76,10 @@ Signed-in users can save hubs under `/data/users/<sha256(id)>/`; idle hubs are p
 | `VIZ_EPHEM_MAX_TOTAL_MB` | `2048` | Temporary-upload budget, including in-flight uploads. When full, only hubs idle for 10+ minutes are reclaimed (oldest first); otherwise `507` |
 | `VIZ_EPHEM_MAX_BYTES_PER_IP_MB` | `512` | Temporary-upload storage per client IP (`429` above limit) |
 | `VIZ_EPHEM_MAX_HUBS` | `2` | Temporary hubs per browser session; a new upload replaces that session's oldest one, but only if the upload is accepted |
-| `VIZ_UPLOAD_MAX_COMPRESSED_MB` | `100` | Maximum compressed upload size (`413` above limit) |
-| `VIZ_UPLOAD_MAX_UNCOMPRESSED_MB` | `400` | Streaming decompression cap (`413` above limit) |
-| `VIZ_UPLOAD_MAX_FILES` | `2500` | Maximum files per uploaded hub |
+| `VIZ_EPHEM_MAX_MODELS` | `10` | Temporary uploaded single models per browser session (`413` above limit) |
+| `VIZ_UPLOAD_MAX_COMPRESSED_MB` | `250` | Maximum compressed upload size (`413` above limit) |
+| `VIZ_UPLOAD_MAX_UNCOMPRESSED_MB` | `2048` | Streaming decompression cap (`413` above limit; CSV forecast files compact automatically to Parquet on upload) |
+| `VIZ_UPLOAD_MAX_FILES` | `10000` | Maximum files per uploaded hub |
 | `VIZ_UPLOAD_RATE_PER_MIN` | `6` | Per-client-IP upload rate (`429` above limit) |
 | `VIZ_UPLOAD_MAX_CONCURRENT` | `3` | Simultaneous uploads being extracted |
 | `VIZ_UPLOAD_MIN_KBPS` | `128` | Minimum average upload speed; the body must arrive within `max(2 min, size ÷ this rate)` or the upload fails with `408` |
@@ -93,12 +94,13 @@ Signed-in users can save hubs under `/data/users/<sha256(id)>/`; idle hubs are p
 | `VIZ_AUTH_EMAIL_HEADER` | `X-Auth-Request-Email` | Ordered headers read for the email |
 | `VIZ_AUTH_NAME_HEADER` | `X-Auth-Request-Preferred-Username,X-Auth-Request-User` | Ordered headers read for the display name |
 | `VIZ_SSO_LOGIN_URL` | `""` | Sign-in link shown in the UI (`/auth/login` in the reference setup) |
-| `VIZ_SSO_LOGOUT_URL` | `""` | Where `/auth/logout` sends the browser after clearing the app cookie (`/oauth2/sign_out`) |
+| `VIZ_SSO_LOGOUT_URL` | `""` | Where `POST /auth/logout` sends the browser after clearing the app cookie (`/oauth2/sign_out`) |
 | `VIZ_SSO_LABEL` | `Sign in` | Sign-in button label |
 | `VIZ_ALLOW_DEV_USER` | `0` | Must be `1` to enable `VIZ_DEV_USER` (never honored when `VIZ_TRUST_PROXY_AUTH=1`) |
 | `VIZ_DEV_USER` | `""` | Local development identity |
-| `VIZ_USER_QUOTA_MB` | `250` | Saved-hub storage per user |
+| `VIZ_USER_QUOTA_MB` | `250` | Saved-hub and saved-model storage per user (shared quota pool) |
 | `VIZ_USER_MAX_HUBS` | `5` | Saved hubs per user |
+| `VIZ_USER_MAX_MODELS` | `25` | Saved single models per user (`413` above limit) |
 | `VIZ_USERS_MAX_TOTAL_MB` | `15360` | Saved-hub storage across all users (`507` above limit); the reference deployment sets `10240` |
 | `VIZ_USER_COLD_AFTER_HOURS` | `24` | Idle time before saved hubs are compressed |
 | `VIZ_MAX_PRIVATE_HUBS_LOADED` | `4` | Uploaded hubs kept loaded in memory (LRU; eviction frees memory but keeps on-disk caches). The reference deployment sets `6` for a 6Gi pod |
@@ -113,7 +115,7 @@ Boolean and integer variables are validated at startup; a malformed value stops 
 
 ## Upload Security Guarantees
 
-- **Strict Hubverse allowlist:** clients filter files in-browser (`next/features/WebUpload.js`) and the server re-enforces the same allowlist (`web/bundle.py:validate_hubverse_relpath`) before touching disk. Model metadata YAML is capped at 64 KB per file.
-- **No symlinks or path traversal:** absolute paths, `..`, backslashes, NUL bytes, duplicate entries, and symlinks abort extraction (`400`).
-- **Streaming resource bounds:** compressed and decompressed byte counts are enforced per chunk during streaming gzip decompression, and the whole body must arrive within the `VIZ_UPLOAD_MIN_KBPS` deadline.
-- **Tenant isolation:** temporary and saved hubs are bound to an `HttpOnly; SameSite=Lax` session cookie or the signed sign-in cookie, excluded from global catalogs, globes, and peer truth, and served with `Cache-Control: private, no-store`.
+- **Strict Hubverse allowlist:** clients filter files in-browser ([next/features/upload/bundle.js](../next/features/upload/bundle.js)) and the server re-enforces the same allowlist ([web/bundle.py](../web/bundle.py) and [core/ingest.py](../core/ingest.py)) before touching disk. `hub-config/*.json` is capped at 4 MB, and model metadata YAML is capped at 64 KB with nesting depth capped at 32.
+- **No symlinks or path traversal:** absolute paths, `..`, backslashes, NUL bytes, duplicate entries, unlisted model segments, and symlinks abort extraction or loading (`400`/`404`).
+- **Streaming resource & bomb bounds:** compressed and decompressed byte counts, `.csv.gz` expansion, Parquet column/row/uncompressed footer limits (`inspect_parquet_limits`), and socket upload deadlines (`VIZ_UPLOAD_MIN_KBPS`) are enforced before full materialization.
+- **Tenant & CSRF isolation:** temporary and saved uploads are bound to an `HttpOnly; SameSite=Lax` session cookie or signed sign-in cookie, excluded from shared caches/catalogs/globes/peer truth, served with `Cache-Control: private, no-store`, and protected on POST via `Sec-Fetch-Site` and `Origin` checks.

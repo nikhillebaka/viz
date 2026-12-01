@@ -67,6 +67,7 @@ export function isCategoricalTarget(targetMeta) {
 }
 export const LEVELS = Object.freeze([0.95, 0.8, 0.5]);
 const DEFAULT_LEVELS = Object.freeze([0.95]);
+export const DEFAULT_LAYERS = Object.freeze(["asof"]);
 
 /**
  * Valid interval levels, widest first, without duplicates ([] = medians only).
@@ -102,7 +103,7 @@ export function defaults(manifest, sel) {
   const base = manifest.baselineFor?.(target) ?? manifest.baseline;
   const picks = (manifest.recommended || []).filter((id) => id !== base && manifest.modelById.has(id)).slice(0, 3);
   const def = create({ selected: picks });
-  return { target, location, date: defaultDate(manifest, sel ?? def), sel: def, levels: [...DEFAULT_LEVELS], rulers: false, focus: null };
+  return { target, location, date: defaultDate(manifest, sel ?? def), sel: def, levels: [...DEFAULT_LEVELS], layers: [...DEFAULT_LAYERS], rulers: false, focus: null };
 }
 
 /**
@@ -154,13 +155,15 @@ function modelSets(manifest) {
   const sets = [["*", selectable.map((m) => m.id)]];
   const desig = selectable.filter((m) => m.designated).map((m) => m.id);
   if (desig.length) sets.push(["@designated", desig]);
-  const local = selectable.filter((m) => m.source === "local" || m.source === "synthetic").map((m) => m.id);
+  const srcOf = (m) => (typeof manifest.describeSource === "function" ? manifest.describeSource(m) : null);
+  const local = selectable.filter((m) => (srcOf(m) ? srcOf(m).isLocal : (m.source === "local" || m.source === "synthetic"))).map((m) => m.id);
   if (local.length) sets.push(["@local", local]);
-  const repo = selectable.filter((m) => !m.source || m.source === "repo").map((m) => m.id);
+  const repo = selectable.filter((m) => (srcOf(m) ? srcOf(m).kind === "repo" : (!m.source || m.source === "repo"))).map((m) => m.id);
   if (repo.length) sets.push(["@repo", repo]);
   const byHub = new Map();
   for (const m of selectable) {
-    if (m.source === "hub" && m.hub) {
+    const isHub = srcOf(m) ? srcOf(m).kind === "hub" : m.source === "hub";
+    if (isHub && m.hub) {
       if (!byHub.has(m.hub)) byHub.set(m.hub, []);
       byHub.get(m.hub).push(m.id);
     }
@@ -233,7 +236,7 @@ export function parseUrl(search, manifest) {
   if (q.has("models") || q.has("chart")) {
     const raw = q.get("models");
     const selected = decodeModels(raw, manifest);
-    const flags = { showAll: !!showAll, baseline: baseline !== false };
+    const flags = { showAll: !!showAll, baseline: !!baseline };
     if (q.has("chart")) {
       const charted = q.get("chart").split(",").map((s) => (isModel(manifest, s.trim()) ? s.trim() : null));
       out.sel = fromLists({ selected, charted, ...flags });
@@ -255,8 +258,10 @@ export function parseUrl(search, manifest) {
   if (q.has("rulers")) out.rulers = q.get("rulers") === "1";
   const focus = q.get("focus");
   if (focus && manifest.modelById.has(focus)) out.focus = focus;
-  if (q.has("lay")) out.layers = parseLayers(q.get("lay"));
-  else if (q.has("indicators")) { // an old viz link's signals, where they have a layer
+  if (q.has("lay")) {
+    const rawLay = q.get("lay").trim().toLowerCase();
+    out.layers = (rawLay === "none" || rawLay === "0" || rawLay === "") ? [] : parseLayers(q.get("lay"));
+  } else if (q.has("indicators")) { // an old viz link's signals, where they have a layer
     const OLD = { nssp: "nssp", ilinet: "ili", flusurvnet: "flusurv", unrevised: "asof", peak_forecasts: "peaks", prior_season: "seasons" };
     const ids = q.get("indicators").split(",").map((k) => OLD[k.trim()] ?? (k.trim().startsWith("season_") ? "seasons" : ""));
     if (ids.some(Boolean)) out.layers = parseLayers(ids);
@@ -434,12 +439,13 @@ export function writeUrl(state, manifest, search = "") {
       if (!sameList(bySlot, chartedBySlot(create({ selected: decoded })))) p.push(["chart", bySlot.map((id) => id ?? "").join(",")]);
     }
     if (sel.showAll) p.push(["all", "1"]);
-    if (!sel.baseline) p.push(["base", "0"]);
+    if (sel.baseline) p.push(["base", "1"]);
   }
   if (state.levels && !sameList(state.levels, DEFAULT_LEVELS)) p.push(["pi", state.levels.length ? state.levels.map((l) => Math.round(l * 100)).join(",") : "none"]);
   if (state.rulers) p.push(["rulers", "1"]);
   if (state.focus) p.push(["focus", state.focus]);
-  if (state.layers?.length) p.push(["lay", state.layers.join(",")]);
+  const layers = state.layers ?? d.layers;
+  if (layers && !sameList(layers, DEFAULT_LAYERS)) p.push(["lay", layers.length ? layers.join(",") : "none"]);
   if (state.trajectories) p.push(["traj", "1"]);
   const effectiveTarget = state.target || d.target;
   const dimSpecs = targetDimSpecs(manifest.targetById.get(effectiveTarget));

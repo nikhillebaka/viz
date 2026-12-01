@@ -989,7 +989,12 @@ export function mountGlobeView(host, ctx) {
 
         const cid = co.iso2 || co.id;
         const reg = regionByCountryIso(cid);
-        if (reg) hitCountries.push({ ...co, iso2: co.iso2, screenRings });
+        const subAlpha = cid === "US" ? stateAlpha
+          : cid === "CA" ? caAlpha
+          : cid === "CD" ? cdAlpha
+          : 0;
+        const countryAlpha = 1 - subAlpha;
+        if (reg && subAlpha < 0.9) hitCountries.push({ ...co, iso2: co.iso2, screenRings });
         const skipCountryShade = (cid === "US" && stateAlpha > 0.35)
           || (cid === "CA" && (caAlpha > 0.35 || onAlpha > 0.35))
           || (cid === "CD" && cdAlpha > 0.35);
@@ -997,15 +1002,23 @@ export function mountGlobeView(host, ctx) {
         const isHov = hoverItem?.kind === "country" && hoverItem.id === cid;
         const isSel = !!(reg && selectedKey === reg.key);
 
-        g.fillStyle = luminanceFill(norm, isSel, isHov, !!reg);
-        g.fill("evenodd");
-        g.lineWidth = reg ? 0.85 : 0.55;
-        g.strokeStyle = reg ? inkSecondary : inkFaint;
-        g.stroke();
-        if (isSel || isHov) countryHighlights.push({ screenRings, isSel });
+        if (countryAlpha > 0.02) {
+          g.save();
+          g.globalAlpha = countryAlpha;
+          g.fillStyle = luminanceFill(norm, isSel, isHov, !!reg);
+          g.fill("evenodd");
+          g.lineWidth = reg ? 0.85 : 0.55;
+          g.strokeStyle = reg ? inkSecondary : inkFaint;
+          g.stroke();
+          g.restore();
+          if (isSel || isHov) countryHighlights.push({ screenRings, isSel, alpha: countryAlpha });
+        }
       }
       for (const hl of countryHighlights) {
+        g.save();
+        g.globalAlpha = hl.alpha;
         drawHighlight(hl.screenRings, hl.isSel, 1.8, 1.25);
+        g.restore();
       }
     }
 
@@ -1192,15 +1205,17 @@ export function mountGlobeView(host, ctx) {
         const norm = reg ? normForRegionKey(reg.key) : null;
         const fFade = fadeFor ? fadeFor(key, feat) : 1;
 
-        g.beginPath();
-        for (const sr of screenRings) {
-          g.moveTo(sr[0], sr[1]);
-          for (let i = 2; i < sr.length; i += 2) g.lineTo(sr[i], sr[i + 1]);
-          g.closePath();
+        if (alpha * fFade > 0.02) {
+          g.beginPath();
+          for (const sr of screenRings) {
+            g.moveTo(sr[0], sr[1]);
+            for (let i = 2; i < sr.length; i += 2) g.lineTo(sr[i], sr[i + 1]);
+            g.closePath();
+          }
+          g.globalAlpha = alpha * fFade;
+          g.fillStyle = luminanceFill(norm, isSel, isHov, !!reg);
+          g.fill("evenodd");
         }
-        g.globalAlpha = alpha * fFade;
-        g.fillStyle = luminanceFill(norm, isSel, isHov, !!reg);
-        g.fill("evenodd");
         if (isSel || isHov) pendingHighlights.push({ screenRings, isSel });
       }
 
@@ -1231,7 +1246,7 @@ export function mountGlobeView(host, ctx) {
       alpha: caAlpha,
       kindTag: "ca-prov",
       keyForFeature: (f) => `CA-${String(f.id).toUpperCase()}`,
-      fadeFor: (k) => (k === "CA-ON" && onAlpha > 0 ? Math.max(0.18, 1 - onAlpha * 0.82) : 1),
+      fadeFor: (k) => (k === "CA-ON" && onAlpha > 0 ? Math.max(0, 1 - onAlpha) : 1),
     });
     drawSubnationalOverlay({
       geo: onGeo,

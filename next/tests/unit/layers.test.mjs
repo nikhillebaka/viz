@@ -28,7 +28,9 @@ test("layers round-trip through the URL as lay=", () => {
   const q = writeUrl(s, m);
   assert.equal(q, "?lay=asof,ili");
   assert.deepEqual(parseUrl(q, m).layers, ["asof", "ili"]);
-  assert.equal(writeUrl({ ...s, layers: [] }, m), "");
+  assert.equal(writeUrl({ ...s, layers: ["asof"] }, m), "");
+  assert.equal(writeUrl({ ...s, layers: [] }, m), "?lay=none");
+  assert.deepEqual(parseUrl("?lay=none", m).layers, []);
   assert.deepEqual(parseUrl("?lay=nope", m).layers, []);
   assert.deepEqual(parseUrl("?indicators=ma2,season_2023/24,ilinet,unrevised", m).layers, ["asof", "seasons", "ili"]);
 });

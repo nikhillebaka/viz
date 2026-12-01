@@ -4,6 +4,9 @@ Supports quantile Vincentization (median and mean), optional spatial splitting (
 strict monotonicity enforcement (quantile rearrangement), and data integrity tracking.
 """
 
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 import json
@@ -11,18 +14,43 @@ import logging
 from pathlib import Path
 import re
 import threading
-from typing import Dict, List, Optional, Any, Set, Tuple
+import time
+from typing import Dict, Iterator, List, Optional, Any, Set, Tuple
 
 import polars as pl
 
 from viz.core.cache_manager import NULL_VALUES
+from viz.core.overlay import current_overlay, reset_overlay, set_overlay
 from viz.core.parallel import ordered_map
 
 logger = logging.getLogger("viz.synthetic_ensemble")
 
 # Ensemble IDs double as directory names under local-output/synthetic/, so restrict them to safe characters
-ENSEMBLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+ENSEMBLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_CACHED_FORECASTS = 32
+MAX_SCOPED_ENSEMBLES_PER_OWNER = 5
+MAX_SCOPED_OWNERS = 256
+DEFAULT_SCOPED_TTL_SECONDS = 1800.0
+MAX_ENSEMBLE_NAME_LEN = 80
+MAX_ENSEMBLE_DESC_LEN = 500
+
+# Active synthesis guard against cyclic constituent graphs
+_ACTIVE_SYNTH_IDS: ContextVar[frozenset[str]] = ContextVar("viz_active_synth_ids", default=frozenset())
+
+
+def current_ensemble_owner() -> Optional[str]:
+    """Return the active request's synthetic ensemble owner scope (None in local mode)."""
+    return current_overlay().owner_key
+
+
+@contextmanager
+def ensemble_owner_scope(owner: Optional[str]) -> Iterator[None]:
+    """Bind synthetic ensemble lookups and mutations to `owner` for the lifetime of the block."""
+    token = set_overlay(current_overlay().with_owner(owner))
+    try:
+        yield
+    finally:
+        reset_overlay(token)
 
 
 @dataclass
@@ -97,7 +125,14 @@ class SyntheticEnsembleManager:
     and filesystem export to 'local-output/synthetic/'.
     """
 
-    def __init__(self, base_dir: Path, data_loader: Any = None, synthetic_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        base_dir: Path,
+        data_loader: Any = None,
+        synthetic_dir: Optional[Path] = None,
+        *,
+        scoped_ttl: float = DEFAULT_SCOPED_TTL_SECONDS,
+    ):
         self.base_dir = Path(base_dir).resolve()
         self.data_loader = data_loader
         self.synthetic_dir = (
@@ -106,7 +141,12 @@ class SyntheticEnsembleManager:
             else (self.base_dir / "local-output" / "synthetic").resolve()
         )
         self._session_ensembles: Dict[str, SyntheticEnsembleConfig] = {}
-        self._cached_forecasts: Dict[Tuple[str, Tuple[str, ...]], pl.DataFrame] = {}
+        self._local_version: int = 0
+        self._scoped_ensembles: Dict[str, Dict[str, SyntheticEnsembleConfig]] = {}
+        self._scoped_touched: Dict[str, float] = {}
+        self._scoped_version: Dict[str, int] = {}
+        self._scoped_ttl: float = max(60.0, float(scoped_ttl))
+        self._cached_forecasts: "OrderedDict[Tuple[Optional[str], str, Tuple[str, ...]], pl.DataFrame]" = OrderedDict()
         self._lock = threading.Lock()
 
         # Discover previously saved synthetic ensembles on disk
@@ -138,32 +178,123 @@ class SyntheticEnsembleManager:
             self._discover_from_dir(hub_synth)
         self._discover_from_dir(self.synthetic_dir)
 
-    def register_ensemble(self, config: SyntheticEnsembleConfig) -> SyntheticEnsembleConfig:
-        """Register a new session ensemble."""
-        if config.id and not ENSEMBLE_ID_PATTERN.match(config.id):
-            raise ValueError(f"Invalid ensemble id '{config.id}': use only letters, digits, '_' and '-'.")
+    def _invalidate_cached_forecasts(self, ensemble_id: str, owner: Optional[str] = None):
+        """Drop every cached forecast frame for an ensemble within `owner`. Caller holds the lock."""
+        for key in [k for k in self._cached_forecasts if k[0] == owner and k[1] == ensemble_id]:
+            del self._cached_forecasts[key]
+
+    def _invalidate_owner_forecasts(self, owner: str) -> None:
+        """Drop every cached forecast frame belonging to a scoped owner. Caller holds the lock."""
+        for key in [k for k in self._cached_forecasts if k[0] == owner]:
+            del self._cached_forecasts[key]
+
+    def _prune_scoped_unlocked(self, now: float) -> None:
+        """Evict idle scoped buckets past TTL and cap active scoped owners (caller holds lock)."""
+        ttl = max(60.0, float(self._scoped_ttl))
+        expired = [ow for ow, touched in self._scoped_touched.items() if (now - touched) >= ttl]
+        for ow in expired:
+            self._scoped_ensembles.pop(ow, None)
+            self._scoped_touched.pop(ow, None)
+            self._scoped_version[ow] = self._scoped_version.get(ow, 0) + 1
+            self._invalidate_owner_forecasts(ow)
+        if len(self._scoped_ensembles) > MAX_SCOPED_OWNERS:
+            by_age = sorted(self._scoped_touched.items(), key=lambda kv: kv[1])
+            for ow, _ in by_age[: len(self._scoped_ensembles) - MAX_SCOPED_OWNERS]:
+                self._scoped_ensembles.pop(ow, None)
+                self._scoped_touched.pop(ow, None)
+                self._scoped_version[ow] = self._scoped_version.get(ow, 0) + 1
+                self._invalidate_owner_forecasts(ow)
+
+    def owner_signature(self) -> Tuple[Optional[str], int, Tuple[str, ...]]:
+        """
+        Return a compact cache-key tuple for the active owner scope.
+        Web callers without any custom ensembles return `("", 0, ())` so they share caches.
+        """
+        owner = current_ensemble_owner()
         with self._lock:
+            if owner is None:
+                return (None, self._local_version, tuple(sorted(self._session_ensembles.keys())))
+            if owner == "":
+                return ("", 0, ())
+            now = time.time()
+            self._prune_scoped_unlocked(now)
+            bucket = self._scoped_ensembles.get(owner)
+            if not bucket:
+                return ("", 0, ())
+            self._scoped_touched[owner] = now
+            return (owner, self._scoped_version.get(owner, 0), tuple(sorted(bucket.keys())))
+
+    def has_scoped_ensembles(self) -> bool:
+        """True when the active web visitor currently has one or more non-expired custom ensembles."""
+        owner = current_ensemble_owner()
+        if not owner:
+            return False
+        with self._lock:
+            self._prune_scoped_unlocked(time.time())
+            return bool(self._scoped_ensembles.get(owner))
+
+    def _unique_ensemble_id(self, name: str, existing: Set[str], *, check_disk: bool = False) -> str:
+        clean_name = re.sub(r"[^a-zA-Z0-9_-]", "_", (name or "").lower()).strip("_")
+        clean_name = re.sub(r"_+", "_", clean_name)[:48]
+        base_id = f"synth_{clean_name}" if clean_name else "synth_ensemble"
+        candidate_id = base_id
+        counter = 2
+        while candidate_id in existing or (check_disk and (self.synthetic_dir / candidate_id).exists()):
+            suffix = f"_{counter}"
+            candidate_id = f"{base_id[: 64 - len(suffix)]}{suffix}"
+            counter += 1
+        return candidate_id
+
+    def register_ensemble(self, config: SyntheticEnsembleConfig) -> SyntheticEnsembleConfig:
+        """Register a new session or scoped synthetic ensemble."""
+        if config.id and not ENSEMBLE_ID_PATTERN.match(config.id):
+            raise ValueError(f"Invalid ensemble id '{config.id}': use 1-64 characters from A-Z, 0-9, '_', '-'.")
+        config.name = str(config.name or "Synthetic Ensemble").strip()[:MAX_ENSEMBLE_NAME_LEN] or "Synthetic Ensemble"
+        config.description = str(config.description or "")[:MAX_ENSEMBLE_DESC_LEN]
+        constituents = set(config.models or ()) | set(config.state_models or ()) | set(config.national_models or ())
+        if config.id and config.id in constituents:
+            raise ValueError("A synthetic ensemble cannot include itself as a constituent model.")
+
+        owner = current_ensemble_owner()
+        if owner == "":
+            raise ValueError("Session required to create a synthetic ensemble.")
+        with self._lock:
+            if owner is None:
+                taken = set(self._session_ensembles.keys())
+                bad_synth = next((m for m in constituents if m.startswith("synth_") or m in taken), None)
+                if bad_synth is not None:
+                    raise ValueError(f"Synthetic ensemble '{bad_synth}' cannot be nested inside another ensemble.")
+                if not config.id:
+                    config.id = self._unique_ensemble_id(config.name, taken, check_disk=True)
+                if not config.created_at:
+                    config.created_at = datetime.now().isoformat()
+                self._session_ensembles[config.id] = config
+                self._local_version += 1
+                self._invalidate_cached_forecasts(config.id, None)
+                return config
+
+            now = time.time()
+            self._prune_scoped_unlocked(now)
+            bucket = self._scoped_ensembles.setdefault(owner, {})
+            bad_synth = next((m for m in constituents if m.startswith("synth_") or m in bucket), None)
+            if bad_synth is not None:
+                raise ValueError(f"Synthetic ensemble '{bad_synth}' cannot be nested inside another ensemble.")
+            is_new = not config.id or config.id not in bucket
+            if is_new and len(bucket) >= MAX_SCOPED_ENSEMBLES_PER_OWNER:
+                raise ValueError(
+                    f"You can create up to {MAX_SCOPED_ENSEMBLES_PER_OWNER} synthetic ensembles per session."
+                )
+            config.is_saved = False
             if not config.id:
-                clean_name = re.sub(r"[^a-zA-Z0-9_-]", "_", config.name.lower()).strip("_")
-                clean_name = re.sub(r"_+", "_", clean_name)
-                base_id = f"synth_{clean_name}" if clean_name else "synth_ensemble"
-                candidate_id = base_id
-                counter = 2
-                while candidate_id in self._session_ensembles or (self.synthetic_dir / candidate_id).exists():
-                    candidate_id = f"{base_id}_{counter}"
-                    counter += 1
-                config.id = candidate_id
+                config.id = self._unique_ensemble_id(config.name, set(bucket.keys()))
             if not config.created_at:
                 config.created_at = datetime.now().isoformat()
-
-            self._session_ensembles[config.id] = config
-            self._invalidate_cached_forecasts(config.id)
+            bucket[config.id] = config
+            self._scoped_touched[owner] = now
+            self._scoped_version[owner] = self._scoped_version.get(owner, 0) + 1
+            self._prune_scoped_unlocked(now)
+            self._invalidate_cached_forecasts(config.id, owner)
             return config
-
-    def _invalidate_cached_forecasts(self, ensemble_id: str):
-        """Drop every cached forecast frame for an ensemble (cache keys are (ensemble_id, dates)). Caller holds the lock."""
-        for key in [k for k in self._cached_forecasts if k[0] == ensemble_id]:
-            del self._cached_forecasts[key]
 
     def clear_cached_forecasts(self):
         """Drop all cached ensemble forecasts (e.g. after constituent model files change)."""
@@ -179,9 +310,25 @@ class SyntheticEnsembleManager:
 
     def remove_ensemble(self, ensemble_id: str) -> bool:
         """Remove a session or persisted ensemble."""
+        owner = current_ensemble_owner()
+        if owner == "":
+            return False
         with self._lock:
+            if owner is not None:
+                bucket = self._scoped_ensembles.get(owner)
+                if not bucket:
+                    return False
+                config = bucket.pop(ensemble_id, None)
+                self._invalidate_cached_forecasts(ensemble_id, owner)
+                if not bucket:
+                    self._scoped_ensembles.pop(owner, None)
+                    self._scoped_touched.pop(owner, None)
+                self._scoped_version[owner] = self._scoped_version.get(owner, 0) + 1
+                return config is not None
+
             config = self._session_ensembles.pop(ensemble_id, None)
-            self._invalidate_cached_forecasts(ensemble_id)
+            self._local_version += 1
+            self._invalidate_cached_forecasts(ensemble_id, None)
 
             if config and config.is_saved:
                 ens_dir = self._ensemble_dir(ensemble_id)
@@ -195,13 +342,35 @@ class SyntheticEnsembleManager:
 
     def get_config(self, ensemble_id: str) -> Optional[SyntheticEnsembleConfig]:
         """Retrieve configuration for a synthetic ensemble."""
+        owner = current_ensemble_owner()
+        if owner == "":
+            return None
         with self._lock:
-            return self._session_ensembles.get(ensemble_id)
+            if owner is None:
+                return self._session_ensembles.get(ensemble_id)
+            now = time.time()
+            self._prune_scoped_unlocked(now)
+            bucket = self._scoped_ensembles.get(owner)
+            if not bucket or ensemble_id not in bucket:
+                return None
+            self._scoped_touched[owner] = now
+            return bucket.get(ensemble_id)
 
     def list_ensembles(self) -> List[Dict[str, Any]]:
-        """Return list of all registered session and persisted ensembles."""
+        """Return list of all registered ensembles for the active scope."""
+        owner = current_ensemble_owner()
+        if owner == "":
+            return []
         with self._lock:
-            return [c.to_dict() for c in self._session_ensembles.values()]
+            if owner is None:
+                return [c.to_dict() for c in self._session_ensembles.values()]
+            now = time.time()
+            self._prune_scoped_unlocked(now)
+            bucket = self._scoped_ensembles.get(owner)
+            if not bucket:
+                return []
+            self._scoped_touched[owner] = now
+            return [c.to_dict() for c in bucket.values()]
 
     def save_to_disk(self, ensemble_id: str) -> Dict[str, Any]:
         """
@@ -321,49 +490,57 @@ class SyntheticEnsembleManager:
         if len(all_models) < 1:
             return pl.DataFrame(), {"error": "No constituent models configured"}
 
-        # Load forecasts in parallel with lazy Parquet pushdown when available
-        def _load_member(mid: str) -> Optional[pl.DataFrame]:
-            m_df = None
-            if (
-                not self.get_config(mid)
-                and hasattr(self.data_loader, "cache_mgr")
-                and hasattr(self.data_loader, "_resolve_model_id_and_local")
-            ):
-                raw_id, is_local = self.data_loader._resolve_model_id_and_local(mid)
-                lf = self.data_loader.cache_mgr.scan_model(raw_id, is_local=is_local)
-                if lf is not None:
-                    names = set(lf.collect_schema().names())
-                    if "output_type" in names:
-                        lf = lf.filter(pl.col("output_type") == "quantile")
-                    if dates is not None and "reference_date" in names:
-                        if not dates:
-                            return None
-                        lf = lf.filter(pl.col("reference_date").cast(pl.String).is_in([str(d) for d in dates]))
-                    m_df = lf.collect()
-            if m_df is None:
-                m_df = self.data_loader.load_combined_forecasts(mid, dates=dates, as_polars=True)
-            if m_df is None or m_df.is_empty():
-                return None
-            req_cols = ["reference_date", "target", "horizon", "location", "output_type_id", "value"]
-            if not all(c in m_df.columns for c in req_cols):
-                return None
-            filtered = m_df.filter(
-                (pl.col("output_type") == "quantile") if "output_type" in m_df.columns else pl.lit(True)
-            ).with_columns([
-                pl.lit(mid).alias("component_model_id"),
-                pl.col("output_type_id").cast(pl.Float64).round(3),
-                pl.col("horizon").cast(pl.Int32),
-                pl.col("location").cast(pl.String),
-                pl.col("reference_date").cast(pl.String),
-                pl.col("value").cast(pl.Float64),
-            ])
-            if "target_end_date" not in filtered.columns:
-                filtered = filtered.with_columns(pl.col("reference_date").alias("target_end_date"))
-            else:
-                filtered = filtered.with_columns(pl.col("target_end_date").cast(pl.String))
-            return filtered
+        active = _ACTIVE_SYNTH_IDS.get()
+        if config.id and config.id in active:
+            raise ValueError(f"Circular synthetic ensemble reference '{config.id}'")
+        cycle_token = _ACTIVE_SYNTH_IDS.set(active | ({config.id} if config.id else frozenset()))
 
-        loaded_dfs = [df for df in ordered_map(_load_member, all_models) if df is not None and not df.is_empty()]
+        try:
+            # Load forecasts in parallel with lazy Parquet pushdown when available (`ordered_map` copies ContextVars)
+            def _load_member(mid: str) -> Optional[pl.DataFrame]:
+                m_df = None
+                if (
+                    not self.get_config(mid)
+                    and hasattr(self.data_loader, "cache_mgr")
+                    and hasattr(self.data_loader, "_resolve_model_id_and_local")
+                ):
+                    raw_id, is_local = self.data_loader._resolve_model_id_and_local(mid)
+                    lf = self.data_loader.cache_mgr.scan_model(raw_id, is_local=is_local)
+                    if lf is not None:
+                        names = set(lf.collect_schema().names())
+                        if "output_type" in names:
+                            lf = lf.filter(pl.col("output_type") == "quantile")
+                        if dates is not None and "reference_date" in names:
+                            if not dates:
+                                return None
+                            lf = lf.filter(pl.col("reference_date").cast(pl.String).is_in([str(d) for d in dates]))
+                        m_df = lf.collect()
+                if m_df is None:
+                    m_df = self.data_loader.load_combined_forecasts(mid, dates=dates, as_polars=True)
+                if m_df is None or m_df.is_empty():
+                    return None
+                req_cols = ["reference_date", "target", "horizon", "location", "output_type_id", "value"]
+                if not all(c in m_df.columns for c in req_cols):
+                    return None
+                filtered = m_df.filter(
+                    (pl.col("output_type") == "quantile") if "output_type" in m_df.columns else pl.lit(True)
+                ).with_columns([
+                    pl.lit(mid).alias("component_model_id"),
+                    pl.col("output_type_id").cast(pl.Float64).round(3),
+                    pl.col("horizon").cast(pl.Int32),
+                    pl.col("location").cast(pl.String),
+                    pl.col("reference_date").cast(pl.String),
+                    pl.col("value").cast(pl.Float64),
+                ])
+                if "target_end_date" not in filtered.columns:
+                    filtered = filtered.with_columns(pl.col("reference_date").alias("target_end_date"))
+                else:
+                    filtered = filtered.with_columns(pl.col("target_end_date").cast(pl.String))
+                return filtered
+
+            loaded_dfs = [df for df in ordered_map(_load_member, all_models) if df is not None and not df.is_empty()]
+        finally:
+            _ACTIVE_SYNTH_IDS.reset(cycle_token)
 
         if not loaded_dfs:
             return pl.DataFrame(), {"total_tasks": 0, "warnings": ["No data available for constituent models."]}
@@ -477,21 +654,24 @@ class SyntheticEnsembleManager:
         self, ensemble_id: str, dates: Optional[List[str]] = None
     ) -> Optional[pl.DataFrame]:
         """Retrieve synthetic forecasts for a registered ensemble, with caching."""
+        owner = current_ensemble_owner()
         config = self.get_config(ensemble_id)
         if not config:
             return None
 
-        cache_key = (ensemble_id, tuple(sorted(dates)) if dates else ())
+        cache_key = (owner, ensemble_id, tuple(sorted(dates)) if dates else ())
         with self._lock:
             if cache_key in self._cached_forecasts:
+                self._cached_forecasts.move_to_end(cache_key)
                 return self._cached_forecasts[cache_key]
 
         df, _ = self.generate_ensemble_forecasts(config, dates=dates)
         if not df.is_empty():
             with self._lock:
-                # Keep memory bounded: each evaluation scope caches its own date subset
-                if len(self._cached_forecasts) >= MAX_CACHED_FORECASTS:
-                    self._cached_forecasts.clear()
+                # Keep memory bounded via LRU eviction across active scopes and date windows
                 self._cached_forecasts[cache_key] = df
+                self._cached_forecasts.move_to_end(cache_key)
+                while len(self._cached_forecasts) > MAX_CACHED_FORECASTS:
+                    self._cached_forecasts.popitem(last=False)
             return df
         return None

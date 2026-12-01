@@ -673,13 +673,16 @@ class VizConfig:
         self,
         available_models: Optional[List[str]] = None,
         model_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+        *,
+        baseline: Optional[str] = None,
     ) -> List[str]:
         """
         Determine recommended starting models without hardcoded team bias.
         Priority:
         1. Explicit `priority_models` or `recommended_models` in user config
-        2. Official ensemble models (metadata `ensemble=True` or generic `"ensemble"` in id, excluding baselines), up to 2
-        3. Empty list when neither exists (caller falls back transparently or lets user pick)
+        2. Canonical official hub ensemble (metadata `ensemble_of_hub_models` or baseline team prefix)
+        3. Other non-secondary hub ensemble (`ensemble_of_hub_models` / hub team prefix)
+        4. Fallback to up to 2 remaining non-baseline ensembles when no official hub ensemble exists
         """
         if available_models is None:
             available_models = []
@@ -691,17 +694,60 @@ class VizConfig:
                 return res
 
         meta_map = model_meta or {}
-        ensembles: List[str] = []
+        hub_prefixes = set()
+        baseline_sources: List[str] = [baseline] if baseline else []
+        for m in available_models:
+            meta = meta_map.get(m) or {}
+            if meta.get("baseline_model") or "baseline" in m.lower():
+                baseline_sources.append(m)
+        for src in baseline_sources:
+            raw = src.split(":", 1)[1] if ":" in src else src
+            team, sep, _ = raw.lower().partition("-")
+            if sep and team:
+                hub_prefixes.add(team)
+
+        canonical_suffixes = ("ensemble", "hubensemble", "ensemble_v1")
+        secondary_markers = ("hjudge", "judge", "lop", "trained", "experimental", "pilot")
+        tier0 = []
+        tier1 = []
+        tier2 = []
+
         for m in available_models:
             meta = meta_map.get(m) or {}
             if meta.get("baseline_model") or "baseline" in m.lower():
                 continue
-            if meta.get("ensemble") or "ensemble" in m.lower():
-                ensembles.append(m)
+            yaml_hub_ens = bool(meta.get("ensemble_of_hub_models"))
+            if not (meta.get("ensemble") or yaml_hub_ens or "ensemble" in m.lower()):
+                continue
 
-        # Prefer canonical hub ensembles (e.g. shorter hub-level name) stably without team favoritism
-        ensembles.sort(key=lambda mid: (0 if "-ensemble" in mid.lower() or mid.lower().endswith("ensemble") else 1, len(mid), mid))
-        return ensembles[:2]
+            raw = m.split(":", 1)[1] if ":" in m else m
+            low = raw.lower()
+            team_low, sep, suffix = low.partition("-")
+            if not sep:
+                team_low, suffix = "", low
+            is_hub_team = (team_low in hub_prefixes) or team_low.endswith("hub") or ("hubensemble" in low)
+            is_canon = (suffix in canonical_suffixes) or (not sep and low == "ensemble")
+            is_secondary = any(tok in low for tok in secondary_markers)
+            designated = bool(meta.get("designated"))
+
+            if not is_secondary and ((yaml_hub_ens and is_canon) or (is_hub_team and is_canon)):
+                tier0.append((0 if yaml_hub_ens else 1, 0 if not designated else 1, len(m), m))
+            elif not is_secondary and (yaml_hub_ens or is_hub_team):
+                tier1.append((0 if yaml_hub_ens else 1, 0 if not designated else 1, len(m), m))
+            else:
+                has_canon_word = "-ensemble" in low or low.endswith("ensemble")
+                tier2.append((1 if is_secondary else 0, 0 if has_canon_word else 1, len(m), m))
+
+        if tier0:
+            tier0.sort()
+            return [tier0[0][3]]
+        if tier1:
+            tier1.sort()
+            return [tier1[0][3]]
+        if tier2:
+            tier2.sort()
+            return [x[3] for x in tier2[:2]]
+        return []
 
     def get_server_config(self) -> Dict[str, Any]:
         """Get default server host, port, and allowed origins."""

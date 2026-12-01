@@ -539,7 +539,7 @@ class HubContext:
             self.is_enclosing_default = False
             self.cache_dir = (sroot / "cache").resolve()
             self.remote_dir = (self.data_dir / "remote").resolve()
-            self.hub_models_cache_dir = (sroot / "hub_models").resolve()
+            self.hub_models_cache_dir = (self.data_dir / "remote_cache").resolve()
             self.synthetic_dir = (sroot / "synthetic").resolve()
             if uses_flu_surv and (app_surv / "target-hospital-admissions.csv").is_file():
                 self.surveillance_dir = app_surv
@@ -765,6 +765,8 @@ class HubManager:
             from viz.web.config import WebConfig
             from viz.web.scheduler import WebSyncScheduler
             from viz.web.sessions import WebWorkspaceStore
+            from viz.web.storage import TieredQuotaPool
+            from viz.web.user_models import UserModelStore
 
             self.web_config = WebConfig.from_env(self.data_dir)
             self._max_private_loaded = (
@@ -772,10 +774,20 @@ class HubManager:
                 if max_private_loaded is not None
                 else self.web_config.max_private_loaded
             )
+
+            self.web_quota_pool = TieredQuotaPool(self.data_dir, self.web_config)
+            self.user_models = UserModelStore(
+                self.data_dir,
+                self.web_config,
+                quota_pool=self.web_quota_pool,
+            )
             self.web_store = WebWorkspaceStore(
                 self.data_dir,
                 self.web_config,
+                quota_pool=self.web_quota_pool,
                 on_evict=self.evict_private_context,
+                on_maintenance=lambda now_ts: self.user_models.reap_expired(now=now_ts),
+                on_delete_hub=lambda hid: self.user_models.delete_for_hub(hid),
             )
             self.web_scheduler = WebSyncScheduler(self, self.web_config)
             self.web_rate_limiter = UploadRateLimiter(
@@ -784,7 +796,9 @@ class HubManager:
             )
         else:
             self.web_config = None
+            self.web_quota_pool = None
             self.web_store = None
+            self.user_models = None
             self.web_scheduler = None
             self.web_rate_limiter = None
 
@@ -890,6 +904,8 @@ class HubManager:
                 shared_remote_store=self.remote_store,
                 shared_remote_mgr=self.shared_remote_mgr,
             )
+            if self.mode == "web" and self.web_config is not None:
+                ctx.loader.ensemble_mgr._scoped_ttl = max(60.0, float(self.web_config.ephem_ttl_seconds))
             evicted_ctxs: List[HubContext] = []
             with self._lock:
                 self._contexts[target_id] = ctx
@@ -934,13 +950,15 @@ class HubManager:
                 record,
                 self.data_dir,
                 mode=self.mode,
-                include_remote=False,
+                include_remote=True,
                 peer_truth_provider=None,
                 on_shared_change=None,
                 shared_remote_store=self.remote_store,
                 shared_remote_mgr=self.shared_remote_mgr,
                 storage_root=storage_root,
             )
+            if self.mode == "web" and self.web_config is not None:
+                ctx.loader.ensemble_mgr._scoped_ttl = max(60.0, float(self.web_config.ephem_ttl_seconds))
             evicted_ctxs: List[HubContext] = []
             with self._lock:
                 self._private_contexts[hub_id] = ctx
@@ -1034,7 +1052,7 @@ class HubManager:
             self._refresh_cached_server_config()
         with self._lock:
             self._contexts.pop(remote_ws_id, None)
-            loaded = list(self._contexts.values())
+            loaded = list(self._contexts.values()) + list(self._private_contexts.values())
         if not loaded:
             return
         loaded[0]._on_hub_inventory_change(hub_id, changed_models, propagate=False)

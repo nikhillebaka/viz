@@ -407,3 +407,47 @@ test("decodeTrajectories decodes VZT1 binary sample blocks", () => {
   assert.equal(tm.samples.length, 2);
   assert.deepEqual(tm.samples[0].values, [1.5, 2.5, 3.5]);
 });
+
+test("indexManifest describeSource unifies repo, local, uploaded, synthetic, and hub labels", () => {
+  const mLocal = indexManifest({
+    mode: "local",
+    hub_id: "hub_a",
+    hubs: [{ id: "flusight", label: "CDC FluSight", short_label: "FluSight" }],
+    models: [
+      { id: "repo-m", source: "repo" },
+      { id: "loc-m", source: "local" },
+      { id: "up-m", source: "uploaded" },
+      { id: "syn-m", source: "synthetic" },
+      { id: "flu-m", source: "hub", hub: "flusight" },
+    ],
+  });
+  assert.deepEqual(
+    {
+      k: mLocal.describeSource("repo-m").key,
+      p: mLocal.describeSource("repo-m").pickerSection,
+      s: mLocal.describeSource("repo-m").sheetLabel,
+      r: mLocal.describeSource("repo-m").rank,
+    },
+    { k: "repo", p: "This repo", s: "This hub", r: 0 },
+  );
+  assert.equal(mLocal.describeSource("loc-m").isLocal, true);
+  assert.equal(mLocal.describeSource("loc-m").pickerSection, "Local");
+  assert.equal(mLocal.describeSource("up-m").isUploaded, true);
+  assert.equal(mLocal.describeSource("up-m").isPrivate, true);
+  assert.equal(mLocal.describeSource("up-m").pickerSection, "Your models");
+  assert.equal(mLocal.describeSource("syn-m").isSynthetic, true);
+  assert.equal(mLocal.describeSource("syn-m").isPrivate, false);
+  assert.equal(mLocal.describeSource("flu-m").sheetLabel, "FluSight hub");
+  assert.equal(mLocal.sourceLabel("flu-m"), "FluSight");
+
+  const mWeb = indexManifest({
+    mode: "web",
+    hub_id: "ephem_0123456789ab_my-hub",
+    models: [
+      { id: "repo-m", source: "repo" },
+      { id: "syn-m", source: "synthetic" },
+    ],
+  });
+  assert.equal(mWeb.describeSource("repo-m").isPrivate, true);
+  assert.equal(mWeb.describeSource("syn-m").isPrivate, true);
+});

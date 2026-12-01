@@ -1,36 +1,48 @@
-/* Client-side whole-Hubverse folder scanner, strict path filter, VZB1 + gzip packer,
- * and on-theme uploader UI for hosted web mode.
- *
- * Pure helpers (`isAllowedHubversePath`, `normalizeSelectedFiles`, `validateFolderSelection`,
- * `buildVzb1Bytes`) have zero DOM/network dependencies so Node unit tests verify them directly. */
+/* Hosted web-mode uploader UI section and re-exports of pure/transport upload helpers. */
 import { h, safeHref } from "../lib/dom.js";
+import {
+  DEFAULT_LIMITS,
+  MAX_METADATA_FILE_BYTES,
+  MODEL_ID_RE,
+  VZB1_MAGIC,
+  buildVzb1Bytes,
+  classifyDroppedSelection,
+  extOf,
+  fmtBytesShort,
+  inferModelName,
+  isAllowedHubversePath,
+  isAllowedModelForecastFile,
+  isAllowedModelMetadataFile,
+  isAllowedModelUploadFile,
+  normalizeModelSelection,
+  normalizeSelectedFiles,
+  packSummaryForUpload,
+  validateFolderSelection,
+  validateModelSelection,
+  vzb1FramingBytes,
+} from "./upload/bundle.js";
+import { uploadHubBundle, uploadSingleModel } from "./upload/transport.js";
+import { collectDroppedFiles } from "./upload/drop.js";
 
-export const VZB1_MAGIC = "VZB1";
-export const MAX_METADATA_FILE_BYTES = 64 * 1024;
-const SAFE_SEG_RE = /^[A-Za-z0-9._-]+$/;
-const RESERVED_MODEL_NAMES = new Set(["synthetic", "remote"]);
-const MAX_PATH_LEN = 240;
-
-const DEFAULT_LIMITS = {
-  max_compressed_bytes: 100 * 1024 * 1024,
-  max_uncompressed_bytes: 400 * 1024 * 1024,
-  max_files: 2500,
-  max_metadata_file_bytes: MAX_METADATA_FILE_BYTES,
-  ephem_ttl_seconds: 1800,
-  user_quota_bytes: 250 * 1024 * 1024,
-};
-
-const extOf = (name) => {
-  const i = name.lastIndexOf(".");
-  return i >= 0 ? name.slice(i).toLowerCase() : "";
-};
-
-const fmtBytesShort = (n) => {
-  if (!Number.isFinite(n) || n <= 0) return "0 B";
-  const u = ["B", "KB", "MB", "GB"];
-  const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
-  const val = n / 1024 ** i;
-  return `${i === 0 ? Math.round(val) : Number(val.toFixed(1))} ${u[i]}`;
+export {
+  VZB1_MAGIC,
+  MAX_METADATA_FILE_BYTES,
+  MODEL_ID_RE,
+  isAllowedHubversePath,
+  normalizeSelectedFiles,
+  isAllowedModelForecastFile,
+  isAllowedModelMetadataFile,
+  isAllowedModelUploadFile,
+  classifyDroppedSelection,
+  inferModelName,
+  normalizeModelSelection,
+  validateModelSelection,
+  vzb1FramingBytes,
+  validateFolderSelection,
+  buildVzb1Bytes,
+  packSummaryForUpload,
+  uploadHubBundle,
+  uploadSingleModel,
 };
 
 const fmtTtl = (sec) => {
@@ -51,543 +63,51 @@ const fmtIdleDuration = (sec, unit) => {
   return `${h} h`;
 };
 
-/**
- * Exact client-side mirror of `web/bundle.py:validate_hubverse_relpath`.
- * Only Hubverse config, metadata, forecasts, truth, and auxiliary CSV/JSON/Parquet files pass.
- * @param {string} rawPath
- * @returns {string | null}
- */
-export function isAllowedHubversePath(rawPath) {
-  if (typeof rawPath !== "string") return null;
-  if (rawPath.includes("\0") || rawPath.includes("\\") || rawPath.includes(":")) return null;
-  const clean = rawPath.trim();
-  if (!clean || clean.startsWith("/") || clean.endsWith("/") || clean.length > MAX_PATH_LEN) return null;
-  for (let i = 0; i < clean.length; i++) {
-    if (clean.charCodeAt(i) < 32) return null;
-  }
-  const parts = clean.split("/");
-  if (!parts.length || parts.length > 5) return null;
-  for (const seg of parts) {
-    if (!seg || seg === "." || seg === ".." || seg.startsWith(".") || !SAFE_SEG_RE.test(seg)) return null;
-  }
-  const norm = parts.join("/");
-
-  const top = parts[0];
-  const ext = extOf(parts.at(-1));
-  if (top === "hub-config") return parts.length === 2 && ext === ".json" ? norm : null;
-  if (top === "model-metadata") return parts.length === 2 && (ext === ".yml" || ext === ".yaml" || ext === ".json") ? norm : null;
-  if (top === "model-output" || top === "local-output") {
-    if (parts.length !== 3 || RESERVED_MODEL_NAMES.has(parts[1].toLowerCase())) return null;
-    return ext === ".parquet" || ext === ".csv" ? norm : null;
-  }
-  if (top === "target-data") return (parts.length === 2 || parts.length === 3) && (ext === ".parquet" || ext === ".csv") ? norm : null;
-  if (top === "auxiliary-data") return parts.length >= 2 && parts.length <= 4 && (ext === ".csv" || ext === ".json" || ext === ".parquet") ? norm : null;
-  return null;
-}
-
-/**
- * Inspect selected/dropped folder entries, strip common root folder name, filter to Hubverse
- * allowlisted paths, and collect structural compatibility summary.
- * @param {Iterable<File | { file?: File, relPath?: string, webkitRelativePath?: string, name?: string, size?: number }>} rawEntries
- */
-export function normalizeSelectedFiles(rawEntries) {
-  const arr = [...(rawEntries || [])];
-  if (!arr.length) {
-    return {
-      hubName: "",
-      included: [],
-      skippedCount: 0,
-      totalBytes: 0,
-      modelCount: 0,
-      hasTasks: false,
-      hasModelOutput: false,
-      hasTargetData: false,
-      dataFilesCount: 0,
-      valid: false,
-      error: "No files found in selection.",
-    };
-  }
-
-  const withRawPath = arr.map((item) => {
-    const file = item?.file || item;
-    const raw = String(item?.relPath || item?.webkitRelativePath || file?.webkitRelativePath || file?.name || "").replace(/^\/+/, "");
-    return { file, size: Number(item?.size ?? file?.size ?? 0), parts: raw.split("/").filter(Boolean) };
-  }).filter((x) => x.parts.length > 0);
-
-  // Strip common top-level directory name (e.g. "FluSight-forecast-hub/hub-config/tasks.json")
-  const firstSegs = new Set(withRawPath.map((x) => x.parts[0]));
-  const hasSharedRoot = firstSegs.size === 1 && withRawPath.some((x) => x.parts.length > 1);
-  const hubName = hasSharedRoot ? [...firstSegs][0] : "Uploaded Hub";
-
-  const included = [];
-  const models = new Set();
-  let skippedCount = 0;
-  let totalBytes = 0;
-  let hasTasks = false;
-  let hasModelOutput = false;
-  let hasTargetData = false;
-  let dataFilesCount = 0;
-  let rootLooksLikeSubfolder = false;
-
-  for (const item of withRawPath) {
-    const relParts = hasSharedRoot ? item.parts.slice(1) : item.parts;
-    if (!relParts.length) continue;
-    const rawRel = relParts.join("/");
-    if (rawRel === "tasks.json" || rawRel === "admin.json" || rawRel === "oracle-output.csv" || rawRel === "oracle-output.parquet") {
-      rootLooksLikeSubfolder = true;
-    }
-    const cleanRel = isAllowedHubversePath(rawRel);
-    if (!cleanRel) {
-      skippedCount++;
-      continue;
-    }
-    included.push({ relPath: cleanRel, file: item.file, size: item.size });
-    totalBytes += item.size;
-    if (cleanRel === "hub-config/tasks.json") hasTasks = true;
-    if (cleanRel.startsWith("model-output/") || cleanRel.startsWith("local-output/")) {
-      hasModelOutput = true;
-      dataFilesCount++;
-      const m = cleanRel.split("/")[1];
-      if (m) models.add(m);
-    }
-    if (cleanRel.startsWith("target-data/")) {
-      hasTargetData = true;
-      dataFilesCount++;
-    }
-  }
-
-  included.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
-
-  let valid = true;
-  let error = "";
-  if (!hasTasks && !hasModelOutput && !hasTargetData) {
-    valid = false;
-    error = rootLooksLikeSubfolder
-      ? "Select the top-level hub folder containing hub-config/, model-output/, or target-data/ — not a subfolder inside it."
-      : "This folder does not match Hubverse structure (expected hub-config/tasks.json, model-output/, or target-data/).";
-  } else if (dataFilesCount === 0) {
-    valid = false;
-    error = "No forecast tables (.parquet or .csv) found inside model-output/.";
-  } else if (!hasModelOutput) {
-    valid = false;
-    error = "Upload requires at least one forecast table in model-output/ (target-data alone is not supported).";
-  }
-
-  return {
-    hubName,
-    included,
-    skippedCount,
-    totalBytes,
-    modelCount: models.size,
-    hasTasks,
-    hasModelOutput,
-    hasTargetData,
-    dataFilesCount,
-    valid,
-    error,
-  };
-}
-
-/**
- * Bytes the VZB1 framing adds around the files' own bytes: magic + terminator, and per file a path
- * length, the UTF-8 path and a body length. The server's uncompressed cap counts the whole stream.
- * @param {{ relPath?: string }[]} included
- * @returns {number}
- */
-export function vzb1FramingBytes(included) {
-  const enc = new TextEncoder();
-  let n = VZB1_MAGIC.length + 4;
-  for (const item of included || []) n += 4 + enc.encode(String(item?.relPath || "")).length + 8;
-  return n;
-}
-
-/**
- * Validate folder scan summary against server-enforced upload limits.
- * `usage` (from /api/web/status `workspaces`) adds the account checks the server would refuse with:
- * saved-hub count (`user_max_hubs`) and remaining quota (`user_quota_bytes - user_used_bytes`) for the
- * persistent tier. For the temporary tier the server replaces the oldest hub past
- * `ephem_max_hubs_per_session`, so that is a warning, not an error. Missing fields skip their check.
- * @param {ReturnType<typeof normalizeSelectedFiles>} summary
- * @param {Partial<typeof DEFAULT_LIMITS> & { user_max_hubs?: number, ephem_max_hubs_per_session?: number }} [limits]
- * @param {{ tier?: "ephem" | "persistent", ownedCount?: number, usedBytes?: number, quotaBytes?: number }} [usage]
- * @returns {{ ok: boolean, error?: string, warning?: string }}
- */
-export function validateFolderSelection(summary, limits = DEFAULT_LIMITS, usage = {}) {
-  const lim = { ...DEFAULT_LIMITS, ...(limits || {}) };
-  const use = usage || {};
-  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
-  if (!summary?.valid) {
-    return { ok: false, error: summary?.error || "Not a compatible Hubverse hub folder." };
-  }
-  if (summary.included.length > lim.max_files) {
-    return {
-      ok: false,
-      error: `Too many files (${summary.included.length.toLocaleString()} Hubverse files; limit is ${lim.max_files.toLocaleString()}).`,
-    };
-  }
-  const streamBytes = (Number(summary.totalBytes) || 0) + vzb1FramingBytes(summary.included);
-  if (streamBytes > lim.max_uncompressed_bytes) {
-    return {
-      ok: false,
-      error: `Folder data size (${fmtBytesShort(streamBytes)}) exceeds the ${fmtBytesShort(lim.max_uncompressed_bytes)} limit.`,
-    };
-  }
-  const maxMetaBytes = lim.max_metadata_file_bytes ?? MAX_METADATA_FILE_BYTES;
-  for (const item of summary.included) {
-    if (typeof item?.relPath === "string" && item.relPath.startsWith("model-metadata/") && Number(item.size || 0) > maxMetaBytes) {
-      return {
-        ok: false,
-        error: `Metadata file ${item.relPath} (${fmtBytesShort(item.size)}) exceeds the ${fmtBytesShort(maxMetaBytes)} limit.`,
-      };
-    }
-  }
-  const owned = num(use.ownedCount);
-  if (use.tier === "persistent") {
-    const maxHubs = num(lim.user_max_hubs);
-    if (maxHubs != null && owned != null && owned >= maxHubs) {
-      return { ok: false, error: `Account limit reached (${maxHubs} saved hub${maxHubs === 1 ? "" : "s"}). Delete a saved hub first.` };
-    }
-    const quota = num(use.quotaBytes), used = num(use.usedBytes);
-    if (quota != null && quota > 0 && used != null) {
-      const left = Math.max(0, quota - used);
-      if ((Number(summary.totalBytes) || 0) > left) {
-        return {
-          ok: false,
-          error: `Folder data size (${fmtBytesShort(summary.totalBytes)}) exceeds your remaining account storage (${fmtBytesShort(left)} of ${fmtBytesShort(quota)}). Delete a saved hub to free space.`,
-        };
-      }
-    }
-  } else if (use.tier === "ephem") {
-    const maxEphem = num(lim.ephem_max_hubs_per_session);
-    if (maxEphem != null && owned != null && owned >= maxEphem) {
-      return {
-        ok: true,
-        warning: `You already have ${owned} temporary hub${owned === 1 ? "" : "s"} (limit ${maxEphem}); the oldest will be replaced.`,
-      };
-    }
-  }
-  return { ok: true };
-}
-
-/**
- * Assemble a `VZB1` binary stream from `{ relPath, bytes: Uint8Array }[]`. Pure and synchronous for unit tests.
- * @param {{ relPath: string, bytes: Uint8Array }[]} records
- * @returns {Uint8Array}
- */
-export function buildVzb1Bytes(records) {
-  const enc = new TextEncoder();
-  const magic = enc.encode(VZB1_MAGIC);
-  const parts = [magic];
-  let total = magic.length + 4;
-  const encoded = records.map((r) => {
-    const pathBytes = enc.encode(r.relPath);
-    const body = r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes);
-    total += 4 + pathBytes.length + 8 + body.length;
-    return { pathBytes, body };
-  });
-
-  const out = new Uint8Array(total);
-  const dv = new DataView(out.buffer);
-  out.set(magic, 0);
-  let pos = magic.length;
-  for (const { pathBytes, body } of encoded) {
-    dv.setUint32(pos, pathBytes.length, true);
-    pos += 4;
-    out.set(pathBytes, pos);
-    pos += pathBytes.length;
-    dv.setBigUint64(pos, BigInt(body.length), true);
-    pos += 8;
-    out.set(body, pos);
-    pos += body.length;
-  }
-  dv.setUint32(pos, 0, true);
-  return out;
-}
-
-const STREAM_SLICE_BYTES = 256 * 1024;
-const ALLOWED_DROP_TOP_DIRS = new Set([
-  "hub-config",
-  "model-metadata",
-  "model-output",
-  "local-output",
-  "target-data",
-  "auxiliary-data",
-]);
-const SKIP_DROP_DIRS = new Set([".git", ".venv", "__pycache__", "node_modules", ".cache", ".pytest_cache"]);
-
-function makeAbortError(msg = "Upload cancelled.") {
-  const err = new Error(msg);
-  err.name = "AbortError";
-  return err;
-}
-
-async function writeVzb1Records(included, writeChunk, onProgress, checkAborted) {
-  const enc = new TextEncoder();
-  await writeChunk(enc.encode(VZB1_MAGIC));
-  const n = included.length;
-  for (let i = 0; i < n; i++) {
-    checkAborted();
-    const item = included[i];
-    const pathBytes = enc.encode(item.relPath);
-    const body = new Uint8Array(await item.file.arrayBuffer());
-    const hdr = new Uint8Array(4 + pathBytes.length + 8);
-    const dv = new DataView(hdr.buffer);
-    dv.setUint32(0, pathBytes.length, true);
-    hdr.set(pathBytes, 4);
-    dv.setBigUint64(4 + pathBytes.length, BigInt(body.byteLength), true);
-    await writeChunk(hdr);
-    for (let off = 0; off < body.byteLength; off += STREAM_SLICE_BYTES) {
-      await writeChunk(body.subarray(off, off + STREAM_SLICE_BYTES));
-    }
-    if (onProgress && (i === n - 1 || i % 10 === 0)) onProgress((i + 1) / Math.max(1, n));
-  }
-  await writeChunk(new Uint8Array(4));
-}
-
-const tooLargeError = (size, max) => new Error(
-  `Compressed upload (over ${fmtBytesShort(size)}) exceeds the ${fmtBytesShort(max)} upload limit. Remove some model-output files or upload a smaller hub.`,
-);
-
-/**
- * VZB1-frame and gzip the selected files. With `maxBytes`, stops as soon as the output passes it.
- * @param {ReturnType<typeof normalizeSelectedFiles>} summary
- * @param {{ onProgress?: (p: number) => void, signal?: AbortSignal, maxBytes?: number }} [opts]
- * @returns {Promise<{ payload: Blob, size: number, gzip: boolean }>}
- */
-export async function packSummaryForUpload(summary, { onProgress, signal, maxBytes = Infinity } = {}) {
-  let overLimit = null;
-  const checkAborted = () => {
-    if (overLimit) throw overLimit;
-    if (signal?.aborted) throw makeAbortError();
-  };
-  checkAborted();
-  if (typeof CompressionStream === "function") {
-    const cs = new CompressionStream("gzip");
-    const compressedChunks = [];
-    let compressedBytes = 0;
-    const reader = cs.readable.getReader();
-    const drainPromise = (async () => {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value?.byteLength) {
-          compressedChunks.push(value);
-          compressedBytes += value.byteLength;
-          if (compressedBytes > maxBytes) {
-            overLimit = tooLargeError(compressedBytes, maxBytes);
-            compressedChunks.length = 0;
-            await reader.cancel(overLimit).catch(() => {}); // errors the writable side, so a pending write rejects
-            return;
-          }
-        }
-      }
-    })();
-    drainPromise.catch(() => {});
-    const writer = cs.writable.getWriter();
-    const writeChunk = async (chunk) => {
-      checkAborted();
-      await writer.write(chunk);
-    };
-    try {
-      await writeVzb1Records(summary.included, writeChunk, onProgress, checkAborted);
-      await writer.close();
-      await drainPromise;
-      checkAborted();
-    } catch (err) {
-      await writer.abort(err).catch(() => {});
-      await drainPromise.catch(() => {});
-      throw overLimit || err;
-    }
-    return {
-      payload: new Blob(compressedChunks, { type: "application/octet-stream" }),
-      size: compressedBytes,
-      gzip: true,
-    };
-  }
-  const rawChunks = [];
-  let rawBytes = 0;
-  await writeVzb1Records(summary.included, async (chunk) => {
-    checkAborted();
-    rawChunks.push(chunk);
-    rawBytes += chunk.byteLength;
-    if (rawBytes > maxBytes) throw (overLimit = tooLargeError(rawBytes, maxBytes));
-  }, onProgress, checkAborted);
-  return {
-    payload: new Blob(rawChunks, { type: "application/octet-stream" }),
-    size: rawBytes,
-    gzip: false,
-  };
-}
-
-function sendXhrUpload(url, headers, body, { onUploadProgress, onBodySent, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", url, true);
-    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
-    const onAbort = () => xhr.abort();
-    if (signal) {
-      if (signal.aborted) { reject(makeAbortError()); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    const cleanup = () => signal?.removeEventListener("abort", onAbort);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && e.total > 0) onUploadProgress?.(e.loaded / e.total);
-    };
-    // the whole body is on the server: from here it may save the hub even if the request is dropped
-    xhr.upload.onload = () => onBodySent?.();
-    xhr.onload = () => {
-      cleanup();
-      let data = {};
-      try { data = JSON.parse(xhr.responseText || "{}"); } catch { data = {}; }
-      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
-    };
-    xhr.onerror = () => { cleanup(); reject(new Error("Network error during upload.")); };
-    xhr.onabort = () => { cleanup(); reject(makeAbortError()); };
-    xhr.send(body);
-  });
-}
-
-/**
- * Pack, gzip-compress in-browser, and POST a scanned Hubverse folder to `/api/web/upload`.
- * @param {ReturnType<typeof normalizeSelectedFiles>} summary
- * @param {{
- *   tier?: "ephem" | "persistent", limits?: object, usage?: Parameters<typeof validateFolderSelection>[2],
- *   onPhase?: (phase: string, pct?: number) => void, onBodySent?: () => void, signal?: AbortSignal,
- * }} [opts] `usage` adds the account checks (see validateFolderSelection); `onBodySent` fires once the
- *   request body is fully sent (cancelling after that may not stop the server from saving the hub)
- */
-export async function uploadHubBundle(summary, { tier = "ephem", limits = DEFAULT_LIMITS, usage = null, onPhase, onBodySent, signal } = {}) {
-  const lim = { ...DEFAULT_LIMITS, ...(limits || {}) };
-  const check = validateFolderSelection(summary, lim, usage ? { ...usage, tier } : {});
-  if (!check.ok) throw new Error(check.error);
-
-  onPhase?.("Compressing Hubverse files…", 0.1);
-  const { payload, size, gzip } = await packSummaryForUpload(summary, {
-    signal,
-    maxBytes: lim.max_compressed_bytes,
-    onProgress: (p) => onPhase?.("Compressing Hubverse files…", 0.1 + p * 0.45),
-  });
-
-  if (size > lim.max_compressed_bytes) {
-    throw new Error(
-      `Compressed upload (${fmtBytesShort(size)}) exceeds the ${fmtBytesShort(lim.max_compressed_bytes)} upload limit.`,
-    );
-  }
-
-  onPhase?.(`Uploading ${fmtBytesShort(size)}…`, 0.55);
-  const headers = {
-    "Content-Type": "application/octet-stream",
-    "X-Viz-Upload": "1",
-    "X-Viz-Hub-Name": encodeURIComponent(summary.hubName || "Uploaded Hub"),
-    "X-Viz-Storage-Tier": tier,
-  };
-  if (gzip) headers["Content-Encoding"] = "gzip";
-
-  let resStatus = 0;
-  let ok = false;
-  let data = {};
-  if (typeof XMLHttpRequest !== "undefined") {
-    const r = await sendXhrUpload("/api/web/upload", headers, payload, {
-      signal,
-      onBodySent: () => {
-        onBodySent?.();
-        onPhase?.("Validating Hubverse schema…", 0.94);
-      },
-      onUploadProgress: (p) => onPhase?.(`Uploading ${fmtBytesShort(size)}…`, 0.55 + p * 0.35),
-    });
-    ok = r.ok;
-    resStatus = r.status;
-    data = r.data;
-  } else {
-    const res = await fetch("/api/web/upload", { method: "POST", headers, body: payload, signal });
-    onBodySent?.();
-    onPhase?.("Validating Hubverse schema…", 0.94);
-    ok = res.ok;
-    resStatus = res.status;
-    data = await res.json().catch(() => ({}));
-  }
-  if (!ok) {
-    throw new Error(data.error || `Upload failed (HTTP ${resStatus})`);
-  }
-  return data;
-}
-
-/* ---------- Drag-and-drop directory traversal ---------- */
-
-async function collectDroppedFiles(dataTransfer) {
-  const out = [];
-  // Synchronously snapshot all webkitGetAsEntry() handles before any await
-  // (browsers invalidate DataTransfer.items after the first microtask).
-  const items = [...(dataTransfer?.items || [])];
-  const rootEntries = [];
-  const hasEntryApi = items.some((it) => typeof it.webkitGetAsEntry === "function");
-  if (hasEntryApi) {
-    for (const it of items) {
-      const ent = it.webkitGetAsEntry?.();
-      if (ent) rootEntries.push(ent);
-    }
-  }
-  const hasSingleRootDir = rootEntries.length === 1 && rootEntries[0]?.isDirectory;
-
-  const walkEntry = async (entry, prefix, depth) => {
-    if (!entry) return;
-    if (entry.isFile) {
-      const file = await new Promise((res, rej) => entry.file(res, rej));
-      out.push({ file, relPath: prefix ? `${prefix}/${entry.name}` : entry.name, size: file.size });
-      return;
-    }
-    if (entry.isDirectory) {
-      if (depth > 0) {
-        if (!entry.name || entry.name.startsWith(".") || SKIP_DROP_DIRS.has(entry.name)) return;
-        if (hasSingleRootDir && depth === 1 && !ALLOWED_DROP_TOP_DIRS.has(entry.name)) return;
-      }
-      const reader = entry.createReader();
-      const entries = [];
-      while (true) {
-        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
-        if (!batch.length) break;
-        entries.push(...batch);
-      }
-      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-      for (const child of entries) await walkEntry(child, nextPrefix, depth + 1);
-    }
-  };
-
-  if (rootEntries.length) {
-    for (const ent of rootEntries) await walkEntry(ent, "", 0);
-    return out;
-  }
-  return [...(dataTransfer?.files || [])];
-}
-
 /* ---------- On-theme UI Section ---------- */
 
-/* One upload at a time, shared by every uploader on the page (the welcome card, the Data sources panel).
- * It lives here, not in a section, so a re-render or a reopened panel shows the same progress and Cancel
- * (the same AbortController) instead of detaching them, and a second upload can't start. */
-const upload = { phase: "", pct: 0, ctrl: null, sent: false, note: "", noteIsError: false };
-const views = new Set(); // { root, draw, ctx } for each rendered section, newest last
+const upload = {
+  phase: "",
+  pct: 0,
+  ctrl: null,
+  sent: false,
+  scanning: false,
+  note: "",
+  noteIsError: false,
+  suggestedHub: null,
+  tab: "",
+  tier: "",
+};
+const modelDraft = {
+  selection: null,
+  modelName: "",
+  hubId: "",
+};
+const views = new Set();
+let pickerOpen = false;
+let pickerTimer = 0;
 
 /** @returns {boolean} an upload is being scanned, packed or sent */
-export const isUploadBusy = () => Boolean(upload.phase);
+export const isUploadBusy = () => Boolean(upload.phase || upload.scanning);
 
-/* the sections still on the page (the newest is kept even before it is attached) */
+/** @returns {boolean} an upload is busy, a single model is staged, or a native picker dialog is open */
+export const isUploaderActive = () => Boolean(upload.phase || upload.scanning || modelDraft.selection || pickerOpen);
+
 function liveViews() {
   const all = [...views], newest = all.at(-1);
   for (const v of all) if (v !== newest && !v.root.isConnected) views.delete(v);
   return [...views];
 }
 
-function setNote(text, isError = false) {
+function setNote(text, isError = false, suggestedHub = null) {
   upload.note = text;
   upload.noteIsError = isError;
+  upload.suggestedHub = suggestedHub;
 }
 
 function redrawAll() {
   for (const v of liveViews()) v.draw();
 }
 
-/* progress ticks update the bar in place (a full redraw would steal focus from Cancel) */
 function showProgress() {
   for (const v of liveViews()) {
     const textEl = v.root.querySelector(".mo-progress-text");
@@ -598,7 +118,6 @@ function showProgress() {
   }
 }
 
-/* the section that should hear about the outcome: the newest one on the page, else the one that started */
 function outcomeView(starter) {
   const live = liveViews().filter((v) => v.root.isConnected);
   return live.at(-1) || starter;
@@ -612,57 +131,307 @@ function resetUpload() {
 }
 
 /**
- * Render the web-mode SSO account bar (when enabled), private uploaded hubs list, and
- * whole-Hubverse folder uploader matching the existing Data sources visual language.
- * @param {{
- *   webStatus: any,
- *   currentHubId?: string | null,
- *   compact?: boolean,
- *   onOpenHub: (hubId: string) => void,
- *   onUploaded: (result: any) => Promise<void> | void,
- *   onDeleteHub: (hubId: string) => Promise<void> | void,
- *   onCancelled?: () => Promise<void> | void,
- * }} ctx  onUploaded/onCancelled go to the newest section on the page (the upload outlives re-renders);
- *   onCancelled should refresh web status, since a cancel after the body was sent may still create the hub
+ * Render the web-mode SSO account bar (when enabled), private uploaded hubs & single models,
+ * and unified uploader (Single model | Whole hub).
  */
 export function renderWebUploadSection(ctx) {
   const {
     webStatus,
     currentHubId = null,
     compact = false,
+    initialTab = null,
+    hubOptions = [],
+    existingModelsByHub = {},
     onOpenHub,
     onDeleteHub,
+    onDeleteModel,
+    onOpenModel,
   } = ctx;
 
   const auth = webStatus?.auth || {};
   const limits = { user_cold_after_seconds: 86400, ...DEFAULT_LIMITS, ...(webStatus?.limits || {}) };
   const workspaces = webStatus?.workspaces || { all: [], user_used_bytes: 0, user_quota_bytes: 0 };
   const owned = workspaces.all || [];
+  const uploadedModels = webStatus?.uploaded_models || [];
   const ephemMin = Math.max(1, Math.round((limits.ephem_ttl_seconds || 1800) / 60));
   const coldHours = Math.max(1, Math.round((limits.user_cold_after_seconds || 86400) / 3600));
   const maxCompText = fmtBytesShort(limits.max_compressed_bytes);
 
-  let tier = auth.authenticated ? "persistent" : "ephem";
+  const allHubChoices = [];
+  const seenHubIds = new Set();
+  for (const opt of hubOptions || []) {
+    if (opt?.id && !seenHubIds.has(opt.id)) {
+      seenHubIds.add(opt.id);
+      allHubChoices.push({ id: opt.id, label: opt.label || opt.id });
+    }
+  }
+  for (const w of owned) {
+    if (w?.id && !seenHubIds.has(w.id)) {
+      seenHubIds.add(w.id);
+      allHubChoices.push({ id: w.id, label: w.label || w.id });
+    }
+  }
+
+  if (initialTab === "model" || initialTab === "hub") {
+    upload.tab = initialTab;
+  } else if (!upload.tab) {
+    upload.tab = allHubChoices.length > 0 ? "model" : "hub";
+  }
+  if (upload.tab === "model" && !allHubChoices.length && !modelDraft.selection) {
+    upload.tab = "hub";
+  }
+
+  if (!modelDraft.hubId || !allHubChoices.some((hOpt) => hOpt.id === modelDraft.hubId)) {
+    modelDraft.hubId = (currentHubId && allHubChoices.some((hOpt) => hOpt.id === currentHubId))
+      ? currentHubId
+      : (allHubChoices[0]?.id || "");
+  }
+
+  if (!auth.authenticated) {
+    upload.tier = "ephem";
+  } else if (upload.tier !== "persistent" && upload.tier !== "ephem") {
+    upload.tier = "persistent";
+  }
+  const activeTier = () => (auth.authenticated && upload.tier === "persistent" ? "persistent" : "ephem");
   const armed = new Set();
 
   const root = h("div", { class: "mo-upload-wrap" });
+  const contentRoot = h("div");
   const view = { root, draw: () => {}, ctx };
+
+  const curChoices = allHubChoices;
+  const canSingleModel = curChoices.length > 0;
 
   const usageFor = (t) => {
     const all = workspaces.all || [];
     const ofTier = (key, name) => (Array.isArray(workspaces[key]) ? workspaces[key] : all.filter((w) => w.tier === name));
     return {
       ownedCount: (t === "persistent" ? ofTier("persistent", "persistent") : ofTier("ephemeral", "ephem")).length,
+      ownedModelCount: uploadedModels.filter((m) => (t === "persistent" ? m.tier === "persistent" : m.tier !== "persistent")).length,
       usedBytes: workspaces.user_used_bytes,
       quotaBytes: workspaces.user_quota_bytes ?? webStatus?.limits?.user_quota_bytes,
     };
   };
 
+  const armRemove = (key, fn) => async () => {
+    if (!armed.has(key)) {
+      armed.add(key);
+      draw();
+      setTimeout(() => { if (armed.delete(key)) draw(); }, 3500);
+      return;
+    }
+    armed.delete(key);
+    try {
+      await fn();
+    } catch (err) {
+      setNote(err?.message || "Could not remove item.", true);
+      redrawAll();
+    }
+  };
+
+  const attachMetadataDraft = (file) => {
+    if (!file || !modelDraft.selection) return false;
+    if (!isAllowedModelMetadataFile(file.name)) {
+      setNote("Metadata file must end in .yml or .yaml.", true);
+      redrawAll();
+      return false;
+    }
+    const ext = extOf(file.name) === ".yaml" ? ".yaml" : ".yml";
+    const prevMetaSize = modelDraft.selection.metadataFile?.size || 0;
+    modelDraft.selection = {
+      ...modelDraft.selection,
+      metadataFile: { relPath: `metadata${ext}`, file, name: file.name, size: file.size },
+      totalBytes: Math.max(0, modelDraft.selection.totalBytes - prevMetaSize + file.size),
+    };
+    setNote("");
+    redrawAll();
+    return true;
+  };
+
+  const hubFolderInput = h("input", { type: "file", webkitdirectory: "", multiple: true, hidden: true });
+  const modelFilesInput = h("input", { type: "file", multiple: true, accept: ".parquet,.csv,.gz,.csv.gz,.yml,.yaml", hidden: true });
+  const modelFolderInput = h("input", { type: "file", webkitdirectory: "", multiple: true, hidden: true });
+  const metaFileInput = h("input", { type: "file", accept: ".yml,.yaml", hidden: true });
+  const supportsFolderPicker = typeof HTMLInputElement !== "undefined" && "webkitdirectory" in hubFolderInput;
+  root.append(h("div", { hidden: true }, hubFolderInput, modelFilesInput, modelFolderInput, metaFileInput), contentRoot);
+
+  const clearPickerOpen = () => {
+    clearTimeout(pickerTimer);
+    pickerOpen = false;
+  };
+  const openNativePicker = (inputEl) => {
+    pickerOpen = true;
+    clearTimeout(pickerTimer);
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", () => {
+        clearTimeout(pickerTimer);
+        pickerTimer = setTimeout(() => { pickerOpen = false; }, 400);
+      }, { once: true });
+    }
+    inputEl.click();
+  };
+
+  const beginUpload = (pct, label = "Scanning files…") => {
+    if (upload.phase) return false;
+    setNote("");
+    upload.ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    upload.sent = false;
+    upload.phase = label;
+    upload.pct = pct;
+    redrawAll();
+    return true;
+  };
+
+  const endCancelled = (text = "Upload cancelled.", isError = false, suggestedHub = null) => {
+    resetUpload();
+    setNote(text, isError, suggestedHub);
+    redrawAll();
+  };
+
+  const finishHubEntries = async (entries) => {
+    const uploadTier = activeTier();
+    try {
+      const summary = normalizeSelectedFiles(entries);
+      const usage = usageFor(uploadTier);
+      const pre = validateFolderSelection(summary, limits, { ...usage, tier: uploadTier });
+      if (pre.ok && pre.warning) {
+        setNote(pre.warning);
+        redrawAll();
+      }
+      const res = await uploadHubBundle(summary, {
+        tier: uploadTier,
+        limits,
+        usage,
+        signal: upload.ctrl?.signal,
+        onBodySent: () => { upload.sent = true; redrawAll(); },
+        onPhase: (phase, pct) => {
+          upload.phase = phase;
+          upload.pct = pct ?? 0.5;
+          showProgress();
+        },
+      });
+      resetUpload();
+      setNote("");
+      const target = outcomeView(view);
+      await target.ctx.onUploaded?.(res, { detached: !target.root.isConnected });
+    } catch (err) {
+      const aborted = err?.name === "AbortError";
+      endCancelled(aborted ? "Upload cancelled." : (err?.message || "Could not upload Hubverse folder."), !aborted);
+      if (aborted) await outcomeView(view).ctx.onCancelled?.();
+    }
+  };
+
+  const stageModelEntries = (entries) => {
+    const sel = normalizeModelSelection(entries);
+    if (!sel.valid) {
+      setNote(sel.error || "Could not read selected model files.", true);
+      redrawAll();
+      return;
+    }
+    upload.tab = "model";
+    modelDraft.selection = sel;
+    modelDraft.modelName = sel.inferredName || "my-model";
+    if (!modelDraft.hubId && curChoices.length) {
+      modelDraft.hubId = (currentHubId && curChoices.some((hOpt) => hOpt.id === currentHubId))
+        ? currentHubId
+        : curChoices[0].id;
+    }
+    setNote("");
+    redrawAll();
+  };
+
+  const submitStagedModel = async (overrideHubId = null) => {
+    if (!modelDraft.selection) return;
+    const targetHub = overrideHubId || modelDraft.hubId || curChoices[0]?.id || "";
+    if (overrideHubId) modelDraft.hubId = overrideHubId;
+    if (!beginUpload(0.08, "Preparing model upload…")) return;
+    const uploadTier = activeTier();
+    try {
+      const res = await uploadSingleModel(modelDraft.selection, {
+        hubId: targetHub,
+        modelName: modelDraft.modelName,
+        tier: uploadTier,
+        existingModels: existingModelsByHub[targetHub] || [],
+        uploadedModels,
+        limits,
+        usage: usageFor(uploadTier),
+        signal: upload.ctrl?.signal,
+        onBodySent: () => { upload.sent = true; redrawAll(); },
+        onPhase: (phase, pct) => {
+          upload.phase = phase;
+          upload.pct = pct ?? 0.5;
+          showProgress();
+        },
+      });
+      modelDraft.selection = null;
+      modelDraft.modelName = "";
+      resetUpload();
+      setNote("");
+      const target = outcomeView(view);
+      await target.ctx.onModelUploaded?.(res, { detached: !target.root.isConnected });
+    } catch (err) {
+      const aborted = err?.name === "AbortError";
+      endCancelled(
+        aborted ? "Upload cancelled." : (err?.message || "Could not upload model."),
+        !aborted,
+        err?.suggestedHub || null,
+      );
+      if (aborted) await outcomeView(view).ctx.onCancelled?.();
+    }
+  };
+
+  const handleHubEntries = async (entries) => {
+    if (!beginUpload(0.05, "Scanning folder…")) return;
+    await finishHubEntries(entries);
+  };
+
+  for (const inp of [hubFolderInput, modelFilesInput, modelFolderInput, metaFileInput]) {
+    inp.addEventListener("cancel", clearPickerOpen);
+  }
+  hubFolderInput.addEventListener("change", () => {
+    clearPickerOpen();
+    const files = [...(hubFolderInput.files || [])];
+    hubFolderInput.value = "";
+    if (!files.length) return;
+    if (classifyDroppedSelection(files) === "model") {
+      stageModelEntries(files);
+    } else {
+      upload.tab = "hub";
+      handleHubEntries(files);
+    }
+  });
+  modelFilesInput.addEventListener("change", () => {
+    clearPickerOpen();
+    const files = [...(modelFilesInput.files || [])];
+    modelFilesInput.value = "";
+    if (files.length) stageModelEntries(files);
+  });
+  modelFolderInput.addEventListener("change", () => {
+    clearPickerOpen();
+    const files = [...(modelFolderInput.files || [])];
+    modelFolderInput.value = "";
+    if (!files.length) return;
+    if (classifyDroppedSelection(files) === "hub" && normalizeSelectedFiles(files).valid) {
+      upload.tab = "hub";
+      handleHubEntries(files);
+    } else {
+      stageModelEntries(files);
+    }
+  });
+  metaFileInput.addEventListener("change", () => {
+    clearPickerOpen();
+    const f = metaFileInput.files?.[0];
+    metaFileInput.value = "";
+    if (f) attachMetadataDraft(f);
+  });
+
   const draw = () => {
     const busyPhase = upload.phase;
     const pieces = [];
+    const curTab = (upload.tab === "model" && canSingleModel) ? "model" : (upload.tab === "hub" ? "hub" : (canSingleModel ? "model" : "hub"));
+    const curTier = activeTier();
 
-    // 1. Optional SSO account row (flat hairline separator; hidden when SSO is unconfigured)
+    // 1. Optional SSO account row
     if (auth.enabled) {
       const accountText = auth.authenticated
         ? `Signed in as ${auth.email || auth.display_name}`
@@ -670,12 +439,11 @@ export function renderWebUploadSection(ctx) {
       const logoutHref = safeHref(auth.logout_url, { allowRelative: true });
       const loginHref = safeHref(auth.login_url, { allowRelative: true });
       const accountAct = auth.authenticated
-        ? (logoutHref
-          ? h("a", { class: "c-link mo-web-act", href: logoutHref }, "Sign out")
-          : null)
-        : (loginHref
-          ? h("a", { class: "c-link mo-web-act", href: loginHref }, auth.login_label || "Sign in")
-          : null);
+        ? (logoutHref === "/auth/logout"
+          ? h("form", { method: "POST", action: "/auth/logout", style: { display: "inline", margin: 0 } },
+            h("button", { type: "submit", class: "c-link mo-web-act" }, "Sign out"))
+          : (logoutHref ? h("a", { class: "c-link mo-web-act", href: logoutHref }, "Sign out") : null))
+        : (loginHref ? h("a", { class: "c-link mo-web-act", href: loginHref }, auth.login_label || "Sign in") : null);
       pieces.push(h("div", { class: "mo-auth" },
         h("div", { class: "mo-auth-text" },
           h("span", { class: "mo-auth-main" }, accountText),
@@ -685,12 +453,47 @@ export function renderWebUploadSection(ctx) {
         accountAct));
     }
 
-    // 2. Section header + owned uploaded hubs
+    // 2. Owned single models & uploaded hubs
+    const totalOwned = owned.length + uploadedModels.length;
     if (!compact) {
       pieces.push(h("div", { class: "c-section" },
         h("span", { class: "c-section-title" },
-          h("span", null, "Your local hub"),
-          owned.length ? h("span", { class: "c-section-count" }, `${owned.length}`) : null)));
+          h("span", null, "Your uploads"),
+          totalOwned ? h("span", { class: "c-section-count" }, `${totalOwned}`) : null)));
+    }
+
+    for (const um of uploadedModels) {
+      const key = `model::${um.hub_id}::${um.model_id}`;
+      const isArmed = armed.has(key);
+      const stateText = um.tier === "persistent" ? "Saved" : "Private";
+      const meta = [
+        um.hub_label || um.hub_id,
+        `${(um.rounds || 0).toLocaleString()} round${um.rounds === 1 ? "" : "s"}`,
+        fmtBytesShort(um.bytes || 0),
+        um.has_metadata ? null : "no metadata",
+        um.tier === "ephem" && um.ttl_seconds_remaining != null ? fmtTtl(um.ttl_seconds_remaining) : null,
+      ].filter(Boolean).join(" · ");
+
+      pieces.push(h("div", { class: "mo-src mo-web-row", "data-uploaded-model": um.model_id },
+        h("div", { class: "mo-web-main" },
+          h("div", { class: "mo-src-head" },
+            h("span", { class: "mo-src-name" }, um.model_id),
+            h("span", { class: "mo-src-state" }, stateText)),
+          h("div", { class: "mo-src-meta" }, meta)),
+        h("div", { class: "mo-web-acts" },
+          onOpenModel
+            ? h("button", {
+              type: "button", class: "c-link mo-web-act",
+              disabled: Boolean(busyPhase),
+              onclick: () => onOpenModel?.(um),
+            }, "Open")
+            : null,
+          h("button", {
+            type: "button",
+            class: ["mo-text-remove", isArmed && "armed"],
+            disabled: Boolean(busyPhase),
+            onclick: armRemove(key, () => onDeleteModel?.(um)),
+          }, isArmed ? "Delete?" : "Remove"))));
     }
 
     for (const w of owned) {
@@ -724,170 +527,329 @@ export function renderWebUploadSection(ctx) {
             type: "button",
             class: ["mo-text-remove", isArmed && "armed"],
             disabled: Boolean(busyPhase),
-            onclick: async () => {
-              if (!armed.has(w.id)) {
-                armed.add(w.id);
-                draw();
-                setTimeout(() => { if (armed.delete(w.id)) draw(); }, 3500);
-                return;
-              }
-              armed.delete(w.id);
-              try {
-                await onDeleteHub?.(w.id);
-              } catch (err) {
-                setNote(err?.message || "Could not delete workspace.", true);
-                redrawAll();
-              }
-            },
+            onclick: armRemove(w.id, () => onDeleteHub?.(w.id)),
           }, isArmed ? "Delete?" : "Remove"))));
     }
-
-    // 3. Whole-Hubverse folder dropzone + picker
-    const fileInput = h("input", {
-      type: "file",
-      webkitdirectory: "",
-      multiple: true,
-      hidden: true,
-    });
-
-    /* claims the one upload slot; false when another upload is already running */
-    const beginUpload = (pct) => {
-      if (upload.phase) return false;
-      setNote("");
-      upload.ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-      upload.sent = false;
-      upload.phase = "Scanning folder…";
-      upload.pct = pct;
-      redrawAll();
-      return true;
-    };
-
-    const endCancelled = (text = "Upload cancelled.", isError = false) => {
-      resetUpload();
-      setNote(text, isError);
-      redrawAll();
-    };
-
-    const finishUploadEntries = async (entries) => {
-      const uploadTier = auth.authenticated ? tier : "ephem";
-      try {
-        const summary = normalizeSelectedFiles(entries);
-        const usage = usageFor(uploadTier);
-        const pre = validateFolderSelection(summary, limits, { ...usage, tier: uploadTier });
-        if (pre.ok && pre.warning) {
-          setNote(pre.warning);
-          redrawAll();
-        }
-        const res = await uploadHubBundle(summary, {
-          tier: uploadTier,
-          limits,
-          usage,
-          signal: upload.ctrl?.signal,
-          onBodySent: () => { upload.sent = true; redrawAll(); },
-          onPhase: (phase, pct) => {
-            upload.phase = phase;
-            upload.pct = pct ?? 0.5;
-            showProgress();
-          },
-        });
-        resetUpload();
-        setNote("");
-        const target = outcomeView(view);
-        await target.ctx.onUploaded?.(res, { detached: !target.root.isConnected });
-      } catch (err) {
-        const aborted = err?.name === "AbortError";
-        endCancelled(aborted ? "Upload cancelled." : (err?.message || "Could not upload Hubverse folder."), !aborted);
-        // a cancel can land after the server already has the whole body: refresh so a saved hub shows up
-        if (aborted) await outcomeView(view).ctx.onCancelled?.();
-      }
-    };
-
-    const handleEntries = async (entries) => {
-      if (!beginUpload(0.05)) return;
-      await finishUploadEntries(entries);
-    };
-
-    fileInput.addEventListener("change", () => {
-      const files = [...(fileInput.files || [])];
-      fileInput.value = "";
-      if (files.length) handleEntries(files);
-    });
 
     const tierToggle = auth.authenticated
       ? h("div", { class: "mo-tier-tabs", role: "group", "aria-label": "Storage option" },
         h("button", {
           type: "button",
           class: "mo-tier-tab",
-          "aria-pressed": String(tier === "persistent"),
+          "aria-pressed": String(curTier === "persistent"),
           disabled: Boolean(busyPhase),
-          onclick: () => { tier = "persistent"; draw(); },
+          onclick: () => { upload.tier = "persistent"; draw(); },
         }, "Save to account"),
         h("button", {
           type: "button",
           class: "mo-tier-tab",
-          "aria-pressed": String(tier === "ephem"),
+          "aria-pressed": String(curTier === "ephem"),
           disabled: Boolean(busyPhase),
-          onclick: () => { tier = "ephem"; draw(); },
+          onclick: () => { upload.tier = "ephem"; draw(); },
         }, `${ephemMin}-min private`))
       : null;
 
-    const drop = h("div", { class: "mo-upload-zone" },
-      fileInput,
-      h("div", { class: "mo-upload-head" },
-        h("span", { class: "mo-upload-title" }, "Open a local Hubverse folder"),
+    const modeTabs = canSingleModel
+      ? h("div", { class: "mo-tier-tabs", role: "tablist", "aria-label": "Upload type" },
         h("button", {
           type: "button",
-          class: "c-link mo-web-act",
+          role: "tab",
+          class: "mo-tier-tab",
+          "aria-selected": String(curTab === "model"),
+          "aria-pressed": String(curTab === "model"),
           disabled: Boolean(busyPhase),
-          onclick: () => fileInput.click(),
-        }, "Choose folder…")),
-      h("span", { class: "mo-upload-sub" }, auth.authenticated
-        ? `Or drop a folder here. Reads Hubverse files in-browser and uploads them compressed (max ${maxCompText}); saved workspaces archive after ${coldHours} h idle.`
-        : `Or drop a folder here. Reads Hubverse files in-browser, uploads compressed (max ${maxCompText}), and expires after ${ephemMin} min idle.`),
-      tierToggle,
-      busyPhase
-        ? h("div", { class: "mo-progress", role: "status" },
-          h("div", { class: "mo-progress-head", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
-            h("div", { class: "mo-progress-text" }, busyPhase),
-            upload.ctrl
+          onclick: () => { upload.tab = "model"; setNote(""); draw(); },
+        }, "Single model"),
+        h("button", {
+          type: "button",
+          role: "tab",
+          class: "mo-tier-tab",
+          "aria-selected": String(curTab === "hub"),
+          "aria-pressed": String(curTab === "hub"),
+          disabled: Boolean(busyPhase),
+          onclick: () => { upload.tab = "hub"; setNote(""); draw(); },
+        }, "Whole hub"))
+      : null;
+
+    const zoneChildren = [modeTabs].filter(Boolean);
+
+    if (curTab === "model") {
+      if (!modelDraft.selection) {
+        zoneChildren.push(
+          h("div", { class: "mo-upload-head" },
+            h("span", { class: "mo-upload-title" }, "Upload a single model"),
+            h("div", { class: "mo-upload-acts" },
+              supportsFolderPicker
+                ? h("button", {
+                  type: "button",
+                  class: "c-link mo-web-act",
+                  disabled: Boolean(busyPhase),
+                  onclick: () => openNativePicker(modelFolderInput),
+                }, "Choose folder…")
+                : null,
+              h("button", {
+                type: "button",
+                class: "c-link mo-web-act",
+                disabled: Boolean(busyPhase),
+                onclick: () => openNativePicker(modelFilesInput),
+              }, "Choose files…"))),
+          h("span", { class: "mo-upload-sub" }, auth.authenticated
+            ? `Drop forecast files (.parquet, .csv, .csv.gz) or a model folder, with optional .yml metadata (max ${maxCompText}).`
+            : `Drop forecast files (.parquet, .csv, .csv.gz) or a model folder, with optional .yml metadata (max ${maxCompText}, expires after ${ephemMin} min idle).`),
+          h("details", { class: "mo-upload-help" },
+            h("summary", null, "What files are accepted?"),
+            h("div", { class: "mo-upload-help-body" },
+              h("p", null, "Forecast files (single round or multi-round) in ", h("code", null, ".parquet"), ", ", h("code", null, ".csv"), ", or ", h("code", null, ".csv.gz"), ". Include a ", h("code", null, "reference_date"), " column or ", h("code", null, "YYYY-MM-DD"), " in the filename or folder name."),
+              h("p", null, "Model metadata (", h("code", null, ".yml"), ") is optional and can also be added later from the model’s details page."))));
+      } else {
+        const draftSel = modelDraft.selection;
+        const validateDraft = () => validateModelSelection(draftSel, {
+          modelName: modelDraft.modelName,
+          existingModels: existingModelsByHub[modelDraft.hubId] || [],
+          uploadedModels,
+          hubId: modelDraft.hubId,
+          limits,
+          usage: { ...usageFor(curTier), tier: curTier },
+        });
+        let check = validateDraft();
+
+        const nameInput = h("input", {
+          type: "text",
+          class: "mo-model-input",
+          value: modelDraft.modelName,
+          placeholder: "Team-Model",
+          "aria-label": "Model name",
+          disabled: Boolean(busyPhase),
+        });
+        const hubSelect = h("select", {
+          class: "mo-model-select",
+          "aria-label": "Target hub",
+          disabled: Boolean(busyPhase),
+        }, ...curChoices.map((opt) => h("option", { value: opt.id, selected: opt.id === modelDraft.hubId }, opt.label)));
+
+        const nameFeedbackEl = h("div", { class: "mo-note is-error", "aria-live": "polite" });
+        const submitBtn = h("button", {
+          type: "button",
+          class: "c-link mo-web-act",
+          disabled: Boolean(busyPhase) || !check.ok,
+          onclick: () => submitStagedModel(),
+        }, "Add model");
+
+        const syncDraftValidity = () => {
+          check = validateDraft();
+          submitBtn.disabled = Boolean(busyPhase) || !check.ok;
+          if (!check.ok && check.error) {
+            if (check.conflict && check.suggestedName) {
+              nameFeedbackEl.replaceChildren(
+                h("span", null, `Model “${modelDraft.modelName}” already exists here · `),
+                h("button", {
+                  type: "button",
+                  class: "c-link",
+                  onclick: () => {
+                    modelDraft.modelName = check.suggestedName;
+                    nameInput.value = check.suggestedName;
+                    syncDraftValidity();
+                  },
+                }, `Use ${check.suggestedName}`));
+            } else {
+              nameFeedbackEl.textContent = check.error;
+            }
+          } else {
+            nameFeedbackEl.replaceChildren();
+          }
+        };
+        syncDraftValidity();
+
+        nameInput.addEventListener("input", () => {
+          modelDraft.modelName = nameInput.value;
+          syncDraftValidity();
+        });
+        nameInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !submitBtn.disabled) {
+            e.preventDefault();
+            submitStagedModel();
+          }
+        });
+        hubSelect.addEventListener("change", () => {
+          modelDraft.hubId = hubSelect.value;
+          setNote("", false, null);
+          syncDraftValidity();
+        });
+
+        const metaRow = h("div", { class: "mo-model-meta" },
+          draftSel.metadataFile
+            ? h("span", { class: "mo-model-meta-name", title: draftSel.metadataFile.name }, `${draftSel.metadataFile.name} (${fmtBytesShort(draftSel.metadataFile.size)})`)
+            : h("span", { class: "mo-model-meta-name mo-model-meta-none" }, "Optional — none attached (can add later)"),
+          h("div", { class: "mo-upload-acts" },
+            h("button", {
+              type: "button",
+              class: "mo-text-act",
+              disabled: Boolean(busyPhase),
+              onclick: () => openNativePicker(metaFileInput),
+            }, draftSel.metadataFile ? "Replace…" : "Add .yml…"),
+            draftSel.metadataFile
               ? h("button", {
                 type: "button",
-                class: "mo-text-act",
-                // once the body is sent the server may still save the hub, so there is nothing left to cancel
-                disabled: upload.sent,
-                onclick: () => upload.ctrl?.abort(),
-              }, upload.sent ? "Finishing…" : "Cancel")
-              : null),
-          h("div", { class: "mo-bar" }, h("i", { style: { width: `${Math.round(upload.pct * 100)}%` } })))
-        : null,
-      upload.note ? h("div", { class: ["mo-note", upload.noteIsError && "is-error"], "aria-live": "polite" }, upload.note) : null,
-      h("details", { class: "mo-upload-help" },
-        h("summary", null, "What folder structure is expected?"),
-        h("div", { class: "mo-upload-help-body" },
-          h("p", null, "Select the root folder of your Hubverse hub containing ", h("code", null, "hub-config/"), ", ", h("code", null, "model-output/"), ", ", h("code", null, "model-metadata/"), ", ", h("code", null, "target-data/"), ", and optional ", h("code", null, "auxiliary-data/"), "."),
-          h("p", null, "Unrelated files (READMEs, scripts, .git, docs) stay on your computer and are skipped before upload."))));
+                class: "mo-text-remove",
+                disabled: Boolean(busyPhase),
+                onclick: () => {
+                  const rmSize = draftSel.metadataFile?.size || 0;
+                  modelDraft.selection = {
+                    ...draftSel,
+                    metadataFile: null,
+                    totalBytes: Math.max(0, draftSel.totalBytes - rmSize),
+                  };
+                  draw();
+                },
+              }, "Remove")
+              : null));
 
+        metaRow.addEventListener("dragover", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!busyPhase) metaRow.classList.add("is-drag");
+        });
+        metaRow.addEventListener("dragleave", () => metaRow.classList.remove("is-drag"));
+        metaRow.addEventListener("drop", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          metaRow.classList.remove("is-drag");
+          if (busyPhase || upload.scanning) return;
+          upload.scanning = true;
+          try {
+            const entries = await collectDroppedFiles(e.dataTransfer).catch(() => []);
+            const yml = entries.find((x) => isAllowedModelMetadataFile(x.name || x.file?.name || ""));
+            if (!yml) {
+              setNote("Drop a .yml or .yaml metadata file here.", true);
+              redrawAll();
+              return;
+            }
+            attachMetadataDraft(yml.file || yml);
+          } finally {
+            upload.scanning = false;
+          }
+        });
+
+        const filesMeta = [
+          draftSel.folderName ? `${draftSel.folderName}/` : null,
+          `${draftSel.forecastFiles.length} forecast file${draftSel.forecastFiles.length === 1 ? "" : "s"}`,
+          fmtBytesShort(draftSel.totalBytes),
+          draftSel.skippedCount ? `${draftSel.skippedCount} other skipped` : null,
+        ].filter(Boolean).join(" · ");
+
+        zoneChildren.push(
+          h("div", { class: "mo-model-form" },
+            h("div", { class: "mo-model-summary" },
+              h("span", null, filesMeta),
+              h("button", {
+                type: "button",
+                class: "mo-text-remove",
+                disabled: Boolean(busyPhase),
+                onclick: () => { modelDraft.selection = null; modelDraft.modelName = ""; setNote(""); draw(); },
+              }, "Clear")),
+            h("label", { class: "mo-model-field" },
+              h("span", { class: "mo-model-label" }, "Model name"),
+              nameInput),
+            h("label", { class: "mo-model-field" },
+              h("span", { class: "mo-model-label" }, "Hub"),
+              hubSelect),
+            h("div", { class: "mo-model-field" },
+              h("span", { class: "mo-model-label" }, "Metadata"),
+              metaRow),
+            nameFeedbackEl,
+            tierToggle,
+            h("div", { class: "mo-model-submit" },
+              submitBtn,
+              h("span", { class: "mo-upload-sub" }, auth.authenticated ? "" : `Expires after ${ephemMin} min idle`))));
+      }
+    } else {
+      zoneChildren.push(
+        h("div", { class: "mo-upload-head" },
+          h("span", { class: "mo-upload-title" }, "Open a local Hubverse folder"),
+          h("button", {
+            type: "button",
+            class: "c-link mo-web-act",
+            disabled: Boolean(busyPhase) || !supportsFolderPicker,
+            onclick: () => openNativePicker(hubFolderInput),
+          }, "Choose folder…")),
+        h("span", { class: "mo-upload-sub" }, !supportsFolderPicker
+          ? "Folder upload requires a desktop browser."
+          : (auth.authenticated
+            ? `Or drop a folder here. Reads Hubverse files in-browser and uploads them compressed (max ${maxCompText}); saved workspaces archive after ${coldHours} h idle.`
+            : `Or drop a folder here. Reads Hubverse files in-browser, uploads compressed (max ${maxCompText}), and expires after ${ephemMin} min idle.`)),
+        tierToggle,
+        h("details", { class: "mo-upload-help" },
+          h("summary", null, "What folder structure is expected?"),
+          h("div", { class: "mo-upload-help-body" },
+            h("p", null, "Select the root folder of your Hubverse hub containing ", h("code", null, "hub-config/"), ", ", h("code", null, "model-output/"), ", ", h("code", null, "model-metadata/"), ", ", h("code", null, "target-data/"), ", and optional ", h("code", null, "auxiliary-data/"), "."),
+            h("p", null, "Unrelated files (READMEs, scripts, .git, docs) stay on your computer and are skipped before upload."))));
+    }
+
+    if (busyPhase) {
+      zoneChildren.push(h("div", { class: "mo-progress", role: "status" },
+        h("div", { class: "mo-progress-head", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+          h("div", { class: "mo-progress-text" }, busyPhase),
+          upload.ctrl
+            ? h("button", {
+              type: "button",
+              class: "mo-text-act",
+              disabled: upload.sent,
+              onclick: () => upload.ctrl?.abort(),
+            }, upload.sent ? "Finishing…" : "Cancel")
+            : null),
+        h("div", { class: "mo-bar" }, h("i", { style: { width: `${Math.round(upload.pct * 100)}%` } }))));
+    }
+
+    if (upload.note) {
+      const sug = upload.suggestedHub;
+      zoneChildren.push(h("div", { class: ["mo-note", upload.noteIsError && "is-error"], "aria-live": "polite" },
+        h("span", null, upload.note),
+        sug?.id
+          ? h("span", null, " ", h("button", {
+            type: "button",
+            class: "c-link",
+            disabled: Boolean(busyPhase),
+            onclick: () => submitStagedModel(sug.id),
+          }, `Switch to ${sug.label || sug.id} & upload`))
+          : null));
+    }
+
+    const drop = h("div", { class: "mo-upload-zone" }, ...zoneChildren);
     drop.addEventListener("dragover", (e) => {
       e.preventDefault();
-      if (!busyPhase) drop.classList.add("is-drag");
+      if (!busyPhase && !upload.scanning) drop.classList.add("is-drag");
     });
     drop.addEventListener("dragleave", () => drop.classList.remove("is-drag"));
     drop.addEventListener("drop", async (e) => {
       e.preventDefault();
       drop.classList.remove("is-drag");
-      if (upload.phase) return;
-      // snapshot the entries synchronously (DataTransfer empties after this event), then claim the slot
-      const entriesP = collectDroppedFiles(e.dataTransfer).catch(() => []);
-      if (!beginUpload(0.03)) return;
-      const ctrl = upload.ctrl;
-      const entries = await entriesP;
-      if (ctrl?.signal?.aborted) { endCancelled(); return; }
-      if (!entries.length) { endCancelled("No files found in dropped selection.", true); return; }
-      await finishUploadEntries(entries);
+      if (upload.phase || upload.scanning) return;
+      upload.scanning = true;
+      try {
+        const entries = await collectDroppedFiles(e.dataTransfer).catch(() => []);
+        if (!entries.length) {
+          setNote("No files found in dropped selection.", true);
+          redrawAll();
+          return;
+        }
+        if (modelDraft.selection && entries.length === 1 && isAllowedModelMetadataFile(entries[0].name || entries[0].file?.name || "")) {
+          attachMetadataDraft(entries[0].file || entries[0]);
+          return;
+        }
+        const kind = classifyDroppedSelection(entries);
+        if ((kind === "hub" && normalizeSelectedFiles(entries).valid) || !canSingleModel) {
+          upload.tab = "hub";
+          handleHubEntries(entries);
+        } else {
+          stageModelEntries(entries);
+        }
+      } finally {
+        upload.scanning = false;
+      }
     });
 
     pieces.push(drop);
-    root.replaceChildren(...pieces);
+    contentRoot.replaceChildren(...pieces);
   };
 
   view.draw = draw;

@@ -9,6 +9,7 @@ import { Segmented, icon, toast } from "../ui/controls.js";
 import { clearAllCaches } from "../lib/api.js";
 import { getJSON, postJSON, reloadSoon } from "./More.js";
 import { select, chartedBySlot } from "./selection.js";
+import { expandSearch } from "./url.js";
 
 const ARM_MS = 3500;
 const METHODS = [{ value: "median", label: "Median" }, { value: "mean", label: "Mean" }];
@@ -99,15 +100,18 @@ export function openCombine(anchor, { manifest, store }) {
       // select it once the page has reloaded with the new manifest: the URL names the whole current
       // selection plus the ensemble (it may have named none, the selection then coming from storage)
       const next = select(store.get().sel, r.ensemble.id);
+      const expanded = await expandSearch(location.search);
       const url = new URL(location.href);
+      url.search = expanded;
+      url.searchParams.delete("z");
       if (manifest.hub_id) url.searchParams.set("hub", manifest.hub_id);
       url.searchParams.set("models", next.selected.join(","));
       url.searchParams.set("chart", chartedBySlot(next).map((id) => id ?? "").join(","));
-      history.replaceState(history.state, "", url);
       clearAllCaches();
       toast(`Created ${r.ensemble.name}`);
       layer.close(false);
-      reloadSoon();
+      // Navigate directly to the updated URL rather than reload(), so pending syncUrl flushes cannot overwrite models=.
+      setTimeout(() => location.replace(url.toString()), 900);
     } catch (err) {
       preview.className = "mo-preview is-bad"; preview.textContent = err.message;
       createBtn.disabled = false; createBtn.textContent = "Create";
@@ -132,7 +136,8 @@ export function openCombine(anchor, { manifest, store }) {
         try { await postJSON("/api/ensemble/delete", { ensemble_id: e.id }); clearAllCaches(); toast(`Deleted ${e.name}`); reloadSoon(); }
         catch (err) { del.disabled = false; del.textContent = "Delete"; toast(`Couldn't delete · ${err.message}`, { tone: "error" }); }
       });
-      const keep = e.is_saved ? null : h("button", { type: "button", class: "c-btn filled sm" }, "Save");
+      const isWeb = manifest?.mode === "web";
+      const keep = (e.is_saved || isWeb) ? null : h("button", { type: "button", class: "c-btn filled sm" }, "Save");
       keep?.addEventListener("click", async () => {
         keep.disabled = true; keep.textContent = "Saving…";
         try { await postJSON("/api/ensemble/save", { ensemble_id: e.id }); toast(`Saved ${e.name}`); loadSaved(); }

@@ -9,6 +9,7 @@
  * linked, and More.js opens the Guide from that hash on load. Escape closes; ← → don't step the chart
  * while it is open (an open layer stands the time keys down). Content is authored HTML (trusted). */
 import { h } from "../lib/dom.js";
+import { ABOUT } from "../lib/about.js";
 import { openPopover, activeLayer, revealInList } from "../ui/floating.js";
 
 /* ---------------------------------------------------------------- content helpers */
@@ -147,7 +148,7 @@ const FIG = "<!--fig-->";
 const PARTS = [
   { title: "Start here", topics: [
     { id: "start", title: "What viz is",
-      body: `<p>viz is a multi-hub workspace to inspect infectious-disease forecasts and see how accurate they turned out to be across ten built-in repositories — US FluSight, Flu MetroCast, US COVID-19, US RSV, European RespiCast Syndromic &amp; COVID-19, China ID, Canada RVDSS, Ontario Hospitalizations, and DRC BDBV Ebola — alongside your own Hubverse folders (${L("web-workspaces", "uploaded in web mode")} or opened locally). Every round, modeling teams submit probabilistic forecasts — quantiles, categorical rate-change probabilities, or sample trajectories — which viz draws against what actually happened and scores fairly.</p>
+      body: `<p>viz lets you inspect infectious-disease forecasts and evaluate their accuracy across ten public Hubverse repositories (US FluSight, Flu MetroCast, US COVID-19, US RSV, European RespiCast Syndromic &amp; COVID-19, China ID, Canada RVDSS, Ontario Hospitalizations, and DRC BDBV Ebola), alongside your own Hubverse folders (${L("web-workspaces", "uploaded in web mode")} or opened locally). Modeling teams submit probabilistic forecasts each round as quantiles, categorical rate-change probabilities, or sample trajectories, which viz plots against observed data and scores.</p>
 <p>A short tour, top to bottom:</p>
 <ol>
 <li><b>The top bar.</b> Open the 3D ${L("globe", "Globe")}, choose models (${K("/")}), switch place, switch targets across connected hubs, open a place-first ${L("briefings", "Briefing")} (${K("B")}), toggle theme (${K("T")}), or open Data sources in ⋯.</li>
@@ -167,7 +168,7 @@ ${EQ("τ ∈ {0.01, 0.025, 0.05, 0.10, 0.15, …, 0.90, 0.95, 0.975, 0.99}")}
     { id: "fan-chart", title: "Reading the fan chart",
       body: `<p>The chart shows one place and one round. The solid line is what was observed: weekly admissions as reported today. The shade starts at the data cutoff, the last week the models had seen. From there each charted model fans out: a line through its <b>median</b> (its middle guess), with a dot per week, and a band for its <b>interval</b>, the range it expects the truth to land in with the stated probability. The observed line carries on past the cutoff (dotted, with hollow points), so you can see what happened next.</p>
 ${FIG}
-<p>What good looks like: observed points near the medians and inside the bands, with bands narrow enough to be useful. Hover anywhere for exact values: in the forecast weeks, a row per model with its median and range; over history, the observed value for that week. Labels at the end of each fan name the models; there is no legend.</p>
+<p>Observed points should sit near the medians and inside the intervals, with bands narrow enough to stay informative. Hover anywhere for exact values: in the forecast weeks, a row per model with its median and range; over history, the observed value for that week. Labels at the end of each fan name the models; there is no legend.</p>
 <p>Medians are the 0.5 quantile; bands are central intervals from symmetric quantile pairs (95%: 0.025–0.975, 80%: 0.1–0.9, 50%: 0.25–0.75). Observed values are the newest vintage of the target data, so they include later revisions (${L("as-reported", "As reported")} shows the vintage of the round). Labels use the model's own abbreviation from its metadata and add the team or hub only when two would read the same.</p>
 <p>The y-axis is fixed per season and place (observed data and charted medians, rounded up to a round value) and eases when either changes; a season with fewer than 4 observed weeks takes the larger of its own maximum and half of last season's. Gaps in the observed data break the line; it never bridges a missing week.</p>`,
       fig: fanFigure, caption: "One model's forecast: the median through its horizons, with 50%, 80% and 95% bands widening further ahead. The observed line continues past the cutoff." },
@@ -217,7 +218,7 @@ ${FIG}
 
   { title: "Scores", topics: [
     { id: "scores", title: "Reading Scores",
-      body: `<p>Under the chart, Scores ranks models on how well their past forecasts did. Its title line is the scope, read as a sentence: metric · places · dates · horizons · baseline. Each fragment is a menu; one reads in brighter ink when it isn't the default, so an unusual view shows at a glance.</p>
+      body: `<p>Under the chart, Scores ranks models on how well their past forecasts did. The header line shows the active scope (metric · places · dates · horizons · baseline). Click any part to change it; non-default filters are highlighted.</p>
 <p>Each row is a model, sorted by ${L("relative-wis", "relative WIS")} by default: lower is better, and the baseline reads 1.000. Click a row for that model's details: per-horizon scores, small plots, its team and method. Below the table, <b>Calibration</b> asks whether intervals are honest, <b>Horizon</b> how scores change with lead time, and <b>Anatomy</b> what WIS is made of. The ↓ menu exports CSV, TSV or JSON, or copies the equivalent command.</p>
 <p>The default columns are <b>Rel. WIS</b> (pairwise tournament), <b>WIS</b> (mean), <b>MAE</b>, <b>50%</b> and <b>95%</b> coverage, and <b>N</b> (forecasts scored). Optional columns:</p>
 <ul>
@@ -284,7 +285,7 @@ ${FIG}
 <p>The layers are Forecast/100k, Forecast (median), Observed/100k, Observed, Error (median − observed, diverging), Change vs. nowcast ${F("(median<sub>h</sub> − median<sub>0</sub>) / median<sub>0</sub>")} (horizons ≥ 1) and WIS. Rates use ${F("value ÷ population × 100,000")} (count targets only).</p>
 <p>The US forecast is a separate model output, and quantiles don't add (the median of a sum isn't the sum of medians), so a sum of state forecasts and the direct national forecast can legitimately differ.</p>` },
     { id: "peaks", title: "Peaks",
-      body: `<p>Peaks answers two questions for each model: when will the season peak, and how high? Each model gets one row.</p>
+      body: `<p>Peaks compares each model's forecast of when the season will peak and how high it will reach.</p>
 <ul>
 <li><b>When</b>: a strip of weeks, darker where the model puts more probability on the peak, with a tick at its median week. Two dark patches mean it sees two possible peaks, which is why this is drawn as a density rather than a single range.</li>
 <li><b>How high</b>: the peak size, a thin line for the 90% range, a thick bar for 50%, a dot for the median.</li>
@@ -297,7 +298,7 @@ ${FIG}
 ${EQ("RPS = Σ<sub>w</sub> (F(w) − 1(w ≥ w*))²", "log score = −ln max(P(w*), 0.001)")}
 <p>RPS is in weeks: a forecast certain of one week scores its absolute error, so near misses earn credit. Weeks tied at the maximum all count for the log score. Size is scored as WIS as a percentage of the observed peak (so states pool), median % error, and 50% / 90% coverage. Chance the peak is past is the probability a forecast put on weeks up to its own data cutoff. The size axis ignores the widest fifth of 90% upper ends so one wild model can't flatten the rest; whiskers past it end in a caret.</p>` },
     { id: "briefings", title: "Place-First Briefings & surveillance",
-      body: `<p>Open <b>Briefing</b> in the top bar (or press ${K("B")}) for a self-contained situational report for any country, US state, territory, Canadian province/Ontario region, DRC province/health zone, or MetroCast health service area. Briefings unify every connected hub forecasting that place into a single deduplicated outlook alongside live external surveillance, outbreak reports, and virology streams.</p>
+      body: `<p>Open <b>Briefing</b> in the top bar (or press ${K("B")}) for a place-level report for any country, US state, territory, Canadian province/Ontario region, DRC province/health zone, or MetroCast health service area. Briefings combine forecasts from connected hubs for that location alongside external surveillance, outbreak reports, and virology feeds.</p>
 <p>What a Briefing pulls together:</p>
 <ul>
 <li><b>Forecast outlook:</b> Ranks and selects each hub's official ensemble (such as <code>FluSight-ensemble</code>, <code>CovidHub-ensemble</code>, <code>RSVHub-ensemble</code>, <code>epiENGAGE-ensemble_short</code>, <code>respicast-hubEnsemble</code>, hub/team ensembles, or a consensus median across active models), showing recent observed values beside 1–4 step intervals and optional prior-season overlay, plus season peak timing/height and rate-change odds where submitted. Click any KPI card or <b>Open in Chart</b> / <b>Scores</b> to jump directly to the workbench.</li>
@@ -306,7 +307,7 @@ ${EQ("RPS = Σ<sub>w</sub> (F(w) − 1(w ≥ w*))²", "log score = −ln max(P(w
 <li><b>European surveillance &amp; genomic clades:</b> ECDC ERVISS weekly sentinel test positivity (Influenza, SARS-CoV-2, RSV), primary-care ILI/ARI consultation rates, SARI hospitalization rates, UKHSA PCR positivity (England), and Nextstrain North America / Europe variant frequencies, plus Northern Hemisphere WHO/FDA vaccine reference strains.</li>
 <li><b>DRC Ebola (BDBV), Canada &amp; China feeds:</b> Consolidated DRC Ministry of Health / INRB-UMIE situation report series via <b>OCHA HDX</b> (national and health-zone cases, deaths, and contacts), official <b>WHO Disease Outbreak News (DON)</b> situation assessments and cross-border advisories, DRC BDBV reporting delays, and <b>WHO RespiMart FluNet</b> influenza subtyping covering Europe, US, Canada, China, and DRC alongside Canada RVDSS, Ontario bed occupancy, and China ID monthly outlooks.</li>
 </ul>
-<p>Use <b>Print / PDF</b> in the briefing masthead to export a crisp standalone report: interactive controls and the underlying workbench are automatically hidden in print layout.</p>` },
+<p>Use <b>Print / PDF</b> in the briefing header to print or save a PDF; interactive controls and the background workbench are hidden automatically.</p>` },
     { id: "globe", title: "Multi-hub workspace & 3D Globe",
       body: `<p>Click the <b>Globe</b> button in the top bar (or visit <code>#globe</code>) to browse every forecastable jurisdiction on an interactive orthographic 3D sphere. Colors reflect normalized seasonal intensity, latest rate/value, or period-over-period change.</p>
 <p>Zooming controls geographic detail progressively: global/continental view renders high-resolution 1:50m country polygons (detaching distant overseas territories like French Guiana so camera focus stays clean) covering Europe, China, Canada, the US, and DRC; mid-zoom reveals US states, DC/PR, Canadian provinces/Ontario regions, and DRC provinces/health zones; and deep zoom inside covered US states reveals dissolved 95-region Flu MetroCast health service areas and NYC boroughs. Single-location hubs (like national-only China ID) automatically hide the 2D Map tab. Clicking any jurisdiction opens its forecast card with direct jumps into the workbench chart or its Place Briefing.</p>
@@ -318,7 +319,7 @@ ${EQ("RPS = Σ<sub>w</sub> (F(w) − 1(w ≥ w*))²", "log score = −ln max(P(w
 ${EQ("CRPS(F, y) = (1/M)·Σ<sub>i</sub> |x<sub>i</sub> − y| − (1/(2M²))·Σ<sub>i,j</sub> |x<sub>i</sub> − x<sub>j</sub>|", "ES(X, y) = (1/M)·Σ<sub>i</sub> ||X<sub>i</sub> − y||₂ − (1/(2M²))·Σ<sub>i,j</sub> ||X<sub>i</sub> − X<sub>j</sub>||₂")}
 <p><b>CRPS</b> scores each marginal horizon independently in target units and converges to WIS as quantiles grow dense; <b>Rel. CRPS</b> runs a pairwise head-to-head tournament against the hub baseline. <b>Energy Score (ES)</b> evaluates whole multi-week sample vectors simultaneously in Euclidean space ℝ<sup>D</sup>, rewarding models that get cross-week shape and co-movement right.</p>` },
     { id: "pmf", title: "Categorical PMFs, RPS & Log loss",
-      body: `<p>Categorical targets assign probabilities across discrete outcomes — for example FluSight's weekly hospital admission rate change (<code>large_decrease</code>, <code>decrease</code>, <code>stable</code>, <code>increase</code>, <code>large_increase</code>). viz renders them in <b>Matrix</b> (probability heatmap with realized dots), <b>Flow</b> (diverging stacked streams around Stable), and <b>Bars</b> modes, both inline under quantile charts (the <b>Rate change</b> section) and in the main view.</p>
+      body: `<p>Categorical targets assign probabilities across discrete outcomes, such as FluSight's weekly hospital admission rate change (<code>large_decrease</code>, <code>decrease</code>, <code>stable</code>, <code>increase</code>, <code>large_increase</code>). viz renders them in <b>Matrix</b> (probability heatmap with realized dots), <b>Flow</b> (diverging stacked streams around Stable), and <b>Bars</b> modes, both inline under quantile charts (the <b>Rate change</b> section) and in the main view.</p>
 <p>PMF forecasts are scored against realized truth using four proper or categorical metrics:</p>
 ${EQ("RPS = Σ<sub>k=1..K−1</sub> (F(k) − 1(y ≤ k))²", "Log loss = −ln max(p(y), 0.001)", "Brier = Σ<sub>k=1..K</sub> (p<sub>k</sub> − 1(y = k))²")}
 <ul>
@@ -336,24 +337,33 @@ ${EQ("RPS = Σ<sub>k=1..K−1</sub> (F(k) − 1(y ≤ k))²", "Log loss = −ln 
 <p>The column on the left filters: <b>Sets</b> (designated, recommended, selected), then source, kind (individual, ensemble, baseline), the data a model says it uses, family and team, each with how many models it would leave. A click shows only that value; ${K("⌘")}-click adds or removes one. Search by name, team or family; type a filter such as <code>team:umass</code> or <code>data:nssp</code>, or pick one of the filters the search suggests as you type. <b>This season</b> puts models that didn't forecast this season at the bottom (<b>This round</b>: those without a forecast on the chart's round; <b>Any time</b>: neither). The panel on the right shows what the model under the pointer is: its method, data, seasons and rounds, with a link to its page. <b>Select all</b> selects every model the list shows; <b>Clear all</b> deselects everything. The models you've selected sit along the bottom: click one to put it on the chart or take it off, × to deselect it. A <b>designated</b> model is the one a team names as its official entry, the one a hub uses in its ensemble and official evaluation (marked only where a team also has others). Click a model's name in Scores, or the arrow beside it in the picker, to open its page.</p>
 <p>The sources are <code>model-output/</code> (this hub), <code>local-output/</code> (Local: development runs, ignored by git, evaluated side by side), synced hubs (copied into the local cache) and Ensemble (saved combinations). Metadata comes from <code>model-metadata/*.yml</code>: team, abbreviation, <code>designated_model</code>, methods, license. Families group this hub's own models when several share one. Models with no forecasts in the current season are listed apart.</p>` },
     { id: "ensembles", title: "Ensembles and Combine",
-      body: `<p>Combining models usually beats most of the models on their own, because their errors partly cancel. Select two or more models, then choose <b>Combine</b> in the Models picker: pick median or mean, and what to do when a member skipped a forecast. The preview shows how many forecasts the members share. The ensemble is saved and behaves like any other model, on the chart and in Scores.</p>
+      body: `<p>Combining models usually beats most of the models on their own, because their errors partly cancel. Select two or more models, then choose <b>Combine</b> in the Models picker: pick median or mean, and what to do when a member skipped a forecast. The preview shows how many forecasts the members share. The ensemble is saved and behaves like any other model, on the chart and in Scores. In web mode, combined ensembles live privately in your browser session (up to 5 per session).</p>
 <p>The combination is quantile averaging (Vincentization): for each task and level τ, ${F("q<sub>ens</sub>(τ) = median or mean of q<sub>m</sub>(τ)")} over members, then sorted so quantiles never cross. A task keeps only the levels every present member submitted. <b>Pool present</b> combines whoever forecast the task; <b>All or none</b> drops tasks where any member is missing. The median resists one wild member; the mean is smoother. FluSight's own ensemble is a median of designated models.</p>` },
     { id: "data-sources", title: "Data sources, syncing and warnings",
       body: `<p>viz manages a multi-hub workspace: local hubs, <code>local-output/</code> runs, synthetic ensembles, uploaded web folders, and all ten built-in public repositories (<b>CDC FluSight</b>, <b>Flu MetroCast</b>, <b>US COVID-19 Forecast Hub</b>, <b>US RSV Forecast Hub</b>, <b>RespiCast Syndromic</b> with 2023–24 Flu/ARI archives, <b>RespiCast COVID-19</b>, <b>China ID Forecast Hub</b>, <b>Canada RVDSS</b>, <b>Ontario Hospitalizations</b>, and <b>DRC BDBV Hub</b>). Open ⋯ → <b>Data sources</b> to connect hubs, enable/disable providers, sync additional seasons, or use <b>Download all</b> and the local <b>Auto-update daily</b> toggle.</p>
 <p>Every synced file is validated for schema drift, crossing quantiles, negative counts, unknown locations, and duplicate rows. External surveillance and outbreak feeds for Briefings (CDC NWSS, CFA R<sub>t</sub>, NSSP, NREVSS, Delphi FluView, ECDC ERVISS, WHO RespiMart FluNet, UKHSA, Nextstrain, OCHA HDX DRC Ebola, and WHO DON) cache locally as Parquet files under <code>briefings/</code> and refresh asynchronously on demand via <b>Refresh feeds</b>. See also ${L("web-workspaces", "Web uploads and saved workspaces")}.</p>` },
     { id: "web-workspaces", title: "Web uploads and saved workspaces",
-      body: `<p>When hosted in web mode, public hubs sync automatically on a schedule so you can explore right away — and you can inspect your own local Hubverse folder via <b>Choose folder…</b> or drag-and-drop without modifying anything on disk.</p>
+      body: `<p>When hosted in web mode, public hubs sync on a schedule. You can also inspect your own local Hubverse folder via <b>Choose folder…</b> or drag-and-drop without modifying anything on disk.</p>
 <ul>
 <li><b>Browser-side packing:</b> Only valid Hubverse folders and allowlisted files (<code>hub-config/*.json</code>, <code>model-metadata/*.yml|.yaml|.json</code>, <code>model-output/</code>, <code>local-output/</code>, <code>target-data/</code>, and <code>auxiliary-data/</code>) are read, skipping dotfiles and noise like <code>.git/</code>, streamed as compressed <code>VZB1</code> archives with progress and <b>Cancel</b>.</li>
-<li><b>Size safety caps:</b> By default, uploads accept up to 100 MB compressed, 400 MB uncompressed, 2,500 files, and 64 KB per metadata file.</li>
+<li><b>Size safety caps:</b> By default, uploads accept up to 250 MB compressed, 2 GB uncompressed (CSV forecast files compact automatically to Parquet on upload), 10,000 files, and 64 KB per metadata file.</li>
 <li><b>30-min private sessions:</b> Anonymous uploads stay isolated to your browser session cookie, refresh their 30-minute idle timer automatically while in use, and clean up automatically on expiry or via <b>Remove</b>.</li>
-<li><b>Save to account:</b> Where single sign-on is enabled, signed-in users can save hubs persistently under their account quota; idle saved workspaces compress to archive storage after 24 hours and wake transparently the next time you open them.</li>
+<li><b>Save to account:</b> Where single sign-on is enabled, signed-in users can save hubs persistently under their account quota; idle saved workspaces compress to archive storage after 24 hours and unpack automatically the next time you open them.</li>
 </ul>` },
   ] },
 
   { title: "Reference", topics: [
     { id: "glossary", title: "Glossary" },
     { id: "shortcuts", title: "Shortcuts" },
+    { id: "about", title: "About & feedback",
+      body: `<p><b>viz</b> is an open-source workbench for exploring and evaluating Hubverse infectious-disease forecasts.</p>
+<dl class="gd-gloss gd-about">
+  <dt>Created by</dt><dd>${ABOUT.author}</dd>
+  <dt>Email</dt><dd><a href="mailto:${ABOUT.email}">${ABOUT.email}</a></dd>
+  <dt>Source</dt><dd><a href="${ABOUT.repo}" target="_blank" rel="noopener noreferrer">${ABOUT.repo.replace(/^https?:\/\//, "")}</a></dd>
+  <dt>Issues</dt><dd><a href="${ABOUT.issues}" target="_blank" rel="noopener noreferrer">Report a bug or request a feature</a></dd>
+</dl>
+<p>Questions, bug reports, feature ideas, or requests to add a Hubverse hub are welcome. Please send an email or open an issue on GitHub.</p>` },
   ] },
 ];
 
@@ -549,7 +559,7 @@ function build(body) {
     if (t.id === "glossary") {
       const q = query.toLowerCase();
       const rows = GLOSSARY.filter(([a, b]) => !q || `${a} ${b}`.toLowerCase().includes(q));
-      kids.push(h("p", { class: "gd-lede" }, "Every term on the site in one line. Each term opens its topic."),
+      kids.push(h("p", { class: "gd-lede" }, "Select any term to open its section."),
         h("dl", { class: "gd-gloss" }, rows.map(([a, b, to]) => [h("dt", null, h("a", { href: `#guide/${to}`, "data-topic": to }, a)), h("dd", null, b)])));
     } else if (t.id === "shortcuts") {
       kids.push(...SHORTCUTS.map(([g, rows]) => [h("h3", { class: "gd-sub" }, g),

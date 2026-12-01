@@ -34,8 +34,10 @@ export default async function more(page, t) {
 
   await t.step("menu lists its items", async () => {
     const labels = await menuItem(page);
-    for (const l of ["Briefing", "Data sources", "Refresh data", "Copy link", "Guide", "Shortcuts"]) t.ok(labels.includes(l), `menu has ${l}`);
+    for (const l of ["Briefing", "Data sources", "Refresh data", "Copy link", "Guide", "Shortcuts", "About & feedback"]) t.ok(labels.includes(l), `menu has ${l}`);
     t.ok(!labels.includes("Present") && !labels.includes("Methods") && !labels.includes("Classic viz"), "no Present, Methods, or Classic viz");
+    const sub = await page.text(".c-menu .c-menu-sub");
+    t.ok(/Created by Nikhil Lebaka/.test(sub || ""), `attribution subline (${sub})`);
     await shot(page, "menu");
     await closeLayer(page);
   });
@@ -63,7 +65,7 @@ export default async function more(page, t) {
     await closeLayer(page);
   });
 
-  await t.step("Guide opens, searches, and Shortcuts is its last part", async () => {
+  await t.step("Guide opens, searches, and includes Shortcuts & About", async () => {
     await menuItem(page, "Guide");
     await page.waitFor(() => document.querySelectorAll(".gd-sheet .gd-item").length > 20 && !!document.querySelector(".gd-read .gd-title"), { message: "guide topics" });
     t.ok(/^#guide\//.test(await page.eval(() => location.hash)), "hash follows the topic");
@@ -73,8 +75,9 @@ export default async function more(page, t) {
     const m = await page.eval(() => document.querySelectorAll(".gd-item:not([hidden])").length);
     t.ok(m > 0 && m < n, `search filters topics (${n} → ${m})`);
     t.ok((await page.count(".gd-read mark.gd-mark")) > 0, "matches highlighted");
-    const last = await page.eval(() => [...document.querySelectorAll(".gd-item")].at(-1).dataset.topic);
-    t.eq(last, "shortcuts", "Shortcuts is the last topic");
+    const topicIds = await page.eval(() => [...document.querySelectorAll(".gd-item")].map((x) => x.dataset.topic));
+    t.ok(topicIds.includes("shortcuts"), "Shortcuts topic is present");
+    t.eq(topicIds.at(-1), "about", "About & feedback is the last topic");
     await page.eval(() => document.querySelector(".gd-search input").focus());
     await page.key.press("Escape");
     t.eq(await page.eval(() => document.querySelector(".gd-search input")?.value), "", "Escape clears the search first");
@@ -124,6 +127,21 @@ export default async function more(page, t) {
     t.ok(/overlap/.test(p), `preview (${p})`);
     await page.frames(10);
     await shot(page, "combine");
+    await closeLayer(page);
+  });
+
+  await t.step("Attribution menu item and footer Feedback? link open About", async () => {
+    await menuItem(page, "About & feedback");
+    await page.waitFor(() => document.querySelector(".gd-item[aria-current]")?.dataset.topic === "about", { message: "menu opens About" });
+    t.ok(/mailto:nrlebaka@umass\.edu/.test(await page.eval(() => document.querySelector(".gd-about a[href^='mailto:']")?.getAttribute("href") || "")), "About has mailto link");
+    t.ok(/github\.com\/nikhillebaka\/viz/.test(await page.eval(() => document.querySelector(".gd-about a[href*='github.com']")?.getAttribute("href") || "")), "About has repo link");
+    await shot(page, "about");
+    await closeLayer(page);
+
+    const footText = await page.text(".app-foot");
+    t.eq(footText?.trim(), "Feedback?", "footer has only Feedback? link");
+    await page.eval(() => document.querySelector(".app-foot-link")?.click());
+    await page.waitFor(() => document.querySelector(".gd-item[aria-current]")?.dataset.topic === "about", { message: "footer Feedback? opens About" });
     await closeLayer(page);
   });
 

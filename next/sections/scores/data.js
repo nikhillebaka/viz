@@ -74,6 +74,9 @@ export const hasMetrics = (query, full = null) => [query, full].filter(Boolean).
 /** @returns {Promise<object>} /api/model-details for one model */
 export const loadDetails = (id) => cached(caches.details, sk(id), `/api/model-details?model=${encodeURIComponent(id)}`);
 
+/** Drop one cached /api/model-details response (e.g. after attaching a metadata file). */
+export const forgetDetails = (id) => caches.details.delete(sk(id));
+
 /**
  * Observed season curves on a season-week axis, for the Dates popover.
  * @returns {Promise<{ curves: { season, points: { week, date, value, phase }[], peak_weeks, peaked }[], month_ticks }>}

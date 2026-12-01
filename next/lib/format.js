@@ -80,3 +80,18 @@ export function valueFormat(target) {
     compact: guard((v) => si(v, 2)),
   };
 }
+
+/**
+ * Format a byte count cleanly ("94.6 MB", or binary KiB/MiB when `binary: true`).
+ * @param {number} n
+ * @param {{ binary?: boolean }} [opts]
+ * @returns {string}
+ */
+export function fmtBytes(n, { binary = false } = {}) {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const base = binary ? 1024 : 1000;
+  const u = ["B", "KB", "MB", "GB"];
+  const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(base)));
+  const val = n / base ** i;
+  return `${i === 0 ? Math.round(val) : Number(val.toFixed(1))} ${u[i]}`;
+}

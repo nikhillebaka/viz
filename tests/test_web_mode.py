@@ -9,6 +9,7 @@ import socketserver
 import struct
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -20,6 +21,15 @@ ensure_viz_package()
 
 import polars as pl
 import server
+from viz.core.ingest import (
+    SingleModelIncompatibleError,
+    SingleModelTooLargeError,
+    decompress_gzip_bounded,
+    inspect_parquet_limits,
+)
+from viz.core.overlay import OverlayModel, RequestOverlay, request_overlay_scope
+from viz.core.synthetic_ensemble import SyntheticEnsembleConfig, ensemble_owner_scope
+from viz.core.yaml_lite import MetadataValidationError, parse_yaml_mapping, validate_metadata_yaml_text
 from viz.core.workspace import HubManager
 from viz.remote.hubs import BUILTIN_HUBS
 from viz.web.auth import RequestIdentity, auth_public_info, hash_identity, resolve_request_user
@@ -27,11 +37,13 @@ from viz.web.bundle import (
     UploadIncompatibleError,
     UploadTooLargeError,
     UploadValidationError,
+    compact_uploaded_csvs,
     extract_vzb1_stream,
     validate_extracted_hub,
     validate_hubverse_relpath,
 )
 from viz.web.config import WebConfig
+from viz.web.sessions import WebWorkspaceStore
 
 
 def _pack_vzb1(entries: list[tuple[str, bytes]], *, compress: bool = True) -> bytes:
@@ -540,6 +552,800 @@ class TestWebModeSecurityAndWorkspaces(unittest.TestCase):
         info = auth_public_info(None, cfg)
         self.assertFalse(info["enabled"])
         self.assertFalse(info["authenticated"])
+
+    def test_compact_uploaded_csvs_converts_and_shrinks(self):
+        stage = self.scratch_dir / "compact_stage"
+        entries = list(_sample_hub_entries())
+        big_csv = (
+            "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+            + "\n".join(f"2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.5,{i * 1.5}" for i in range(4000))
+            + "\n"
+        ).encode("utf-8")
+        entries = [
+            e if not e[0].startswith("model-output/") else (e[0], big_csv)
+            for e in entries
+        ]
+        for rel, body in entries:
+            p = stage / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+
+        raw_bytes = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+        final_bytes = compact_uploaded_csvs(stage)
+        self.assertLess(final_bytes, raw_bytes // 3)
+        self.assertFalse((stage / "model-output/Test-ModelA/2025-11-22-Test-ModelA.csv").exists())
+        pq = stage / "model-output/Test-ModelA/2025-11-22-Test-ModelA.parquet"
+        self.assertTrue(pq.is_file())
+        self.assertEqual(len(pl.read_parquet(pq)), 4000)
+        self.assertTrue((stage / "target-data/oracle-output.csv").is_file())
+
+    def test_web_per_session_synthetic_ensembles_and_isolation(self):
+        # Populate a 2-model synced public hub under data/remote/flusight
+        hub_dir = self.data_dir / "remote" / "flusight"
+        entries = list(_sample_hub_entries())
+        fc_b = (
+            "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.025,20\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.25,26\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.5,32\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.75,40\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.975,52\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.025,22\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.25,28\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.5,34\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.75,42\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.975,56\n"
+        ).encode("utf-8")
+        entries.append(("model-metadata/Test-ModelB.yml", b"team_name: Test\nmodel_name: ModelB\nmodel_abbr: Test-ModelB\n"))
+        entries.append(("model-output/Test-ModelB/2025-11-22-Test-ModelB.csv", fc_b))
+        for rel, body in entries:
+            p = hub_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+        (hub_dir / "manifest.json").write_text(
+            json.dumps({
+                "version": 1,
+                "files": {
+                    "model-output/Test-ModelA/2025-11-22-Test-ModelA.csv": {
+                        "model": "Test-ModelA",
+                        "reference_date": "2025-11-22",
+                        "path": "model-output/Test-ModelA/2025-11-22-Test-ModelA.csv",
+                        "targets": ["wk inc flu hosp"],
+                        "output_types": ["quantile"],
+                    },
+                    "model-output/Test-ModelB/2025-11-22-Test-ModelB.csv": {
+                        "model": "Test-ModelB",
+                        "reference_date": "2025-11-22",
+                        "path": "model-output/Test-ModelB/2025-11-22-Test-ModelB.csv",
+                        "targets": ["wk inc flu hosp"],
+                        "output_types": ["quantile"],
+                    },
+                },
+                "metadata": {},
+            }),
+            encoding="utf-8",
+        )
+
+        mgr, httpd, port = self._start_web_server({"VIZ_AUTO_SYNC": "0", "VIZ_UPLOAD_RATE_PER_MIN": "30"})
+        try:
+            # 1. Visitor A creates a synthetic ensemble (mints viz_sid automatically)
+            st_c, hdr_c, raw_c = self._http(
+                "POST",
+                port,
+                "/api/ensemble/create",
+                body=json.dumps({
+                    "name": "Session Mean AB",
+                    "method": "mean",
+                    "models": ["Test-ModelA", "Test-ModelB"],
+                    "missing_policy": "flexible",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_c, 200, raw_c.decode("utf-8", "replace"))
+            ens_id = json.loads(raw_c)["ensemble"]["id"]
+            set_cookie = hdr_c.get("Set-Cookie", "")
+            self.assertIn("viz_sid=", set_cookie)
+            jar = http.cookies.SimpleCookie()
+            jar.load(set_cookie)
+            cookie_a = f"viz_sid={jar['viz_sid'].value}"
+
+            # 2. Visitor A sees the ensemble in list, manifest, fan, and metrics with private Cache-Control
+            for ep in (
+                "/api/ensemble/list",
+                "/api/next/manifest",
+                "/api/next/fan?target=wk%20inc%20flu%20hosp&season=2025-2026&location=25",
+                f"/api/next/metrics?target=wk%20inc%20flu%20hosp&season=2025-2026&location=25&models=Test-ModelA,Test-ModelB,{ens_id}",
+            ):
+                st, hdrs, body = self._http("GET", port, ep, headers={"Cookie": cookie_a})
+                self.assertEqual(st, 200, f"{ep} failed")
+                self.assertEqual(hdrs.get("Cache-Control"), "private, no-store")
+                if ep == "/api/ensemble/list":
+                    self.assertEqual([e["id"] for e in json.loads(body)["ensembles"]], [ens_id])
+                elif ep == "/api/next/manifest":
+                    mids = [m["id"] for m in json.loads(body)["models"]]
+                    self.assertIn(ens_id, mids)
+                elif ep.startswith("/api/next/fan"):
+                    self.assertIn(ens_id.encode("utf-8"), body)
+                else:
+                    rows = json.loads(body)["rankings"]
+                    self.assertIn(ens_id, [r["model_id"] for r in rows])
+
+            # 3. Visitor B (no cookie or different cookie) does NOT see Visitor A's ensemble
+            cookie_b = "viz_sid=OtherVisitorSessionToken12345"
+            for hdr in ({}, {"Cookie": cookie_b}):
+                st_l, _, raw_l = self._http("GET", port, "/api/ensemble/list", headers=hdr)
+                self.assertEqual(st_l, 200)
+                self.assertEqual(json.loads(raw_l)["ensembles"], [])
+                st_m, _, raw_m = self._http("GET", port, "/api/next/manifest", headers=hdr)
+                self.assertEqual(st_m, 200)
+                self.assertNotIn(ens_id, [m["id"] for m in json.loads(raw_m)["models"]])
+                st_f, _, raw_f = self._http("GET", port, "/api/next/fan?target=wk%20inc%20flu%20hosp&season=2025-2026&location=25", headers=hdr)
+                self.assertEqual(st_f, 200)
+                self.assertNotIn(ens_id.encode("utf-8"), raw_f)
+                st_e, _, raw_e = self._http("GET", port, "/api/next/metrics?target=wk%20inc%20flu%20hosp&season=2025-2026&location=25", headers=hdr)
+                self.assertEqual(st_e, 200)
+                self.assertNotIn(ens_id, [r["model_id"] for r in json.loads(raw_e)["rankings"]])
+
+            # Visitor B cannot delete Visitor A's ensemble
+            st_del_b, _, _ = self._http(
+                "POST",
+                port,
+                "/api/ensemble/delete",
+                body=json.dumps({"ensemble_id": ens_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_b},
+            )
+            self.assertEqual(st_del_b, 404)
+
+            # 4. /api/ensemble/save stays disabled (403) in web mode
+            st_save, _, _ = self._http(
+                "POST",
+                port,
+                "/api/ensemble/save",
+                body=json.dumps({"ensemble_id": ens_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_save, 403)
+
+            # 5. Per-session cap enforces max 5 ensembles
+            for i in range(2, 6):
+                st_i, _, _ = self._http(
+                    "POST",
+                    port,
+                    "/api/ensemble/create",
+                    body=json.dumps({"name": f"Ens {i}", "method": "median", "models": ["Test-ModelA", "Test-ModelB"]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Cookie": cookie_a},
+                )
+                self.assertEqual(st_i, 200)
+            st_cap, _, _ = self._http(
+                "POST",
+                port,
+                "/api/ensemble/create",
+                body=json.dumps({"name": "Ens 6", "method": "median", "models": ["Test-ModelA", "Test-ModelB"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_cap, 400)
+
+            # 6. Visitor A can delete their ensemble cleanly
+            st_del_a, _, _ = self._http(
+                "POST",
+                port,
+                "/api/ensemble/delete",
+                body=json.dumps({"ensemble_id": ens_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_del_a, 200)
+            st_m_after, _, raw_m_after = self._http("GET", port, "/api/next/manifest", headers={"Cookie": cookie_a})
+            self.assertEqual(st_m_after, 200)
+            self.assertNotIn(ens_id, [m["id"] for m in json.loads(raw_m_after)["models"]])
+
+            # 7. NextData._base_stamp() keeps _truth_cache shared even when Visitor A has synthetic ensembles
+            ctx = mgr.get_context()
+            sid_a = jar["viz_sid"].value
+            with ensemble_owner_scope(None):
+                base_stamp = ctx.next_data._base_stamp()
+                _ = ctx.next_data._observed("wk inc flu hosp")
+            with ensemble_owner_scope(f"sid:{hash_identity(f'sid:{sid_a}')}"):
+                self.assertEqual(ctx.next_data._base_stamp(), base_stamp)
+                self.assertNotEqual(ctx.next_data._stamp(), base_stamp)
+                _ = ctx.next_data._observed("wk inc flu hosp")
+                self.assertEqual(ctx.next_data._truth_cache["wk inc flu hosp"][0], base_stamp[1:])
+
+            # 8. Web /api/ensemble/preview enforces 30-model cap with 400
+            st_prev, _, raw_prev = self._http(
+                "POST",
+                port,
+                "/api/ensemble/preview",
+                body=json.dumps({
+                    "method": "median",
+                    "models": [f"Model-{i}" for i in range(31)],
+                    "missing_policy": "flexible",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_prev, 400)
+            self.assertFalse(json.loads(raw_prev).get("valid"))
+
+            # 9. /next?hub=foo preserves query parameters across redirect
+            opener = urllib.request.build_opener(_NoRedirect)
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                opener.open(f"http://127.0.0.1:{port}/next?hub=remote_flusight&loc=25")
+            self.assertEqual(ctx_err.exception.code, 301)
+            self.assertEqual(ctx_err.exception.headers.get("Location"), "/next/?hub=remote_flusight&loc=25")
+
+            # 10. Web-mode /api/ensemble/create rate limit returns 429 after burst
+            server._ENSEMBLE_LIMITER.clear()
+            for _ in range(server._MAX_ENSEMBLE_CREATE_PER_MIN):
+                self.assertTrue(server._check_ensemble_create_rate("198.51.100.42"))
+            self.assertFalse(server._check_ensemble_create_rate("198.51.100.42"))
+            server._ENSEMBLE_LIMITER.clear()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_compact_uppercase_csv_and_cleanup_leftovers_default(self):
+        # 1. compact_uploaded_csvs handles uppercase .CSV case-insensitively via streaming Parquet
+        stage = self._tmp / "upper_stage"
+        m_dir = stage / "model-output" / "Team-Upper"
+        m_dir.mkdir(parents=True)
+        (stage / "hub-config").mkdir()
+        (stage / "hub-config" / "tasks.json").write_text('{"schema_version":"v3.0.0","rounds":[]}')
+        csv_file = m_dir / "2025-11-22-Team-Upper.CSV"
+        csv_file.write_text(
+            "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+            + ("2025-11-22,wk inc flu hosp,0,2025-11-22,US,quantile,0.5,100.0\n" * 50)
+        )
+        compacted_bytes = compact_uploaded_csvs(stage)
+        self.assertGreater(compacted_bytes, 0)
+        self.assertFalse(csv_file.exists())
+        self.assertTrue((m_dir / "2025-11-22-Team-Upper.parquet").is_file())
+
+        # 2. cleanup_leftovers(max_age_seconds=None) must not crash on .tmp.* inside workspace dirs
+        os.environ["VIZ_SCRATCH_DIR"] = str(self.scratch_dir)
+        cfg = WebConfig.from_env(self.data_dir)
+        store = WebWorkspaceStore(self.data_dir, cfg)
+        ws_dir = store.ephem_root / "deadbeefdeadbeefdeadbeef" / "demo_hub"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        stale_tmp = ws_dir / "model.tmp.123.456.parquet"
+        stale_tmp.write_bytes(b"tmp")
+        future_now = time.time() + 10000.0
+        cleaned = store.cleanup_leftovers(now=future_now)
+        self.assertGreaterEqual(cleaned, 1)
+        self.assertFalse(stale_tmp.exists())
+
+    def _seed_remote_flusight(self) -> None:
+        hub_dir = self.data_dir / "remote" / "flusight"
+        entries = list(_sample_hub_entries())
+        fc_b = (
+            "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.025,20\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.25,26\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.5,32\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.75,40\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.975,52\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.025,22\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.25,28\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.5,34\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.75,42\n"
+            "2025-11-22,wk inc flu hosp,1,2025-11-29,25,quantile,0.975,56\n"
+        ).encode("utf-8")
+        entries.append(("model-metadata/Test-ModelB.yml", b"team_name: Test\nmodel_name: ModelB\nmodel_abbr: Test-ModelB\n"))
+        entries.append(("model-output/Test-ModelB/2025-11-22-Test-ModelB.csv", fc_b))
+        for rel, body in entries:
+            p = hub_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+        (hub_dir / "manifest.json").write_text(
+            json.dumps({
+                "version": 1,
+                "files": {
+                    "model-output/Test-ModelA/2025-11-22-Test-ModelA.csv": {
+                        "model": "Test-ModelA",
+                        "reference_date": "2025-11-22",
+                        "path": "model-output/Test-ModelA/2025-11-22-Test-ModelA.csv",
+                        "targets": ["wk inc flu hosp"],
+                        "output_types": ["quantile"],
+                    },
+                    "model-output/Test-ModelB/2025-11-22-Test-ModelB.csv": {
+                        "model": "Test-ModelB",
+                        "reference_date": "2025-11-22",
+                        "path": "model-output/Test-ModelB/2025-11-22-Test-ModelB.csv",
+                        "targets": ["wk inc flu hosp"],
+                        "output_types": ["quantile"],
+                    },
+                },
+                "metadata": {},
+            }),
+            encoding="utf-8",
+        )
+
+    def test_uploaded_private_hub_retains_compatible_live_public_hubs(self):
+        self._seed_remote_flusight()
+        # Private hub with a distinct local model on the same flu target + locations
+        priv_entries = [
+            e for e in _sample_hub_entries()
+            if not e[0].startswith("model-output/") and not e[0].startswith("model-metadata/")
+        ]
+        fc_priv = (
+            "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.025,8\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.25,11\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.5,15\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.75,20\n"
+            "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.975,28\n"
+        ).encode("utf-8")
+        priv_entries.append(("model-output/Priv-Only/2025-11-22-Priv-Only.csv", fc_priv))
+        priv_entries.append(("model-metadata/Priv-Only.yml", b"team_name: Priv\nmodel_name: Only\nmodel_abbr: Priv-Only\n"))
+
+        mgr, httpd, port = self._start_web_server({"VIZ_AUTO_SYNC": "0", "VIZ_UPLOAD_RATE_PER_MIN": "30"})
+        try:
+            st_up, hdr_up, raw_up = self._http(
+                "POST",
+                port,
+                "/api/web/upload",
+                body=_pack_vzb1(priv_entries, compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Hub-Name": "PrivFluHub",
+                },
+            )
+            self.assertEqual(st_up, 201, raw_up.decode("utf-8", "replace"))
+            jar = http.cookies.SimpleCookie()
+            jar.load(hdr_up["Set-Cookie"])
+            cookie = f"viz_sid={jar['viz_sid'].value}"
+            priv_id = json.loads(raw_up)["hub"]["id"]
+
+            st_m, _, raw_m = self._http(
+                "GET",
+                port,
+                f"/api/next/manifest?workspace={priv_id}",
+                headers={"Cookie": cookie},
+            )
+            self.assertEqual(st_m, 200)
+            man = json.loads(raw_m)
+            models_by_id = {m["id"]: m for m in man["models"]}
+            self.assertIn("Priv-Only", models_by_id)
+            # Synced public FluSight models remain visible alongside private hub models
+            hub_models = [m for m in man["models"] if m.get("source") == "hub"]
+            self.assertTrue(any(m["id"].endswith(":Test-ModelA") for m in hub_models), models_by_id)
+            self.assertTrue(any(m["id"].endswith(":Test-ModelB") for m in hub_models), models_by_id)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_single_model_upload_metadata_isolation_and_ttl(self):
+        self._seed_remote_flusight()
+        # Also seed a second synced public hub with a distinct target so 422 suggested_hub can match it
+        metro_dir = self.data_dir / "remote" / "flu_metrocast"
+        metro_tasks = json.dumps({
+            "schema_version": "https://raw.githubusercontent.com/hubverse-org/schemas/main/v3.0.1/tasks-schema.json",
+            "rounds": [{
+                "round_id_from_variable": True,
+                "round_id": "reference_date",
+                "model_tasks": [{
+                    "task_ids": {
+                        "reference_date": {"required": ["2025-11-22"], "optional": None},
+                        "target": {"required": ["Flu ED visits pct"], "optional": None},
+                        "horizon": {"required": [0, 1], "optional": None},
+                        "location": {"required": ["boston", "nyc"], "optional": None},
+                    },
+                    "output_type": {"quantile": {"output_type_id": {"required": [0.025, 0.25, 0.5, 0.75, 0.975]}}},
+                }],
+            }],
+        }).encode("utf-8")
+        metro_fc = (
+            "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+            "2025-11-22,Flu ED visits pct,0,2025-11-22,boston,quantile,0.5,2.5\n"
+        ).encode("utf-8")
+        metro_locs = "location,location_name,abbreviation\nboston,Boston MA,Bos\nnyc,New York NY,NYC\n".encode("utf-8")
+        metro_oracle = "as_of,target,target_end_date,location,output_type,oracle_value\n2025-12-06,Flu ED visits pct,2025-11-22,boston,quantile,2.4\n".encode("utf-8")
+        for rel, body in (
+            ("hub-config/tasks.json", metro_tasks),
+            ("auxiliary-data/locations.csv", metro_locs),
+            ("target-data/oracle-output.csv", metro_oracle),
+            ("model-output/Metro-Base/2025-11-22-Metro-Base.csv", metro_fc),
+            ("manifest.json", b"{}"),
+        ):
+            p = metro_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+
+        mgr, httpd, port = self._start_web_server({"VIZ_AUTO_SYNC": "0", "VIZ_UPLOAD_RATE_PER_MIN": "30"})
+        try:
+            # 1. Single-model CSV upload without metadata.yml -> no fabricated fallback metadata
+            csv_body = (
+                "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+                "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.025,11\n"
+                "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.25,16\n"
+                "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.5,24\n"
+                "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.75,33\n"
+                "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.975,45\n"
+            ).encode("utf-8")
+            st_a, hdr_a, raw_a = self._http(
+                "POST",
+                port,
+                "/api/web/upload-model?workspace=remote_flusight",
+                body=_pack_vzb1([("forecasts/pred.csv", csv_body)], compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Model-Name": "Single-CsvNoMeta",
+                },
+            )
+            self.assertEqual(st_a, 201, raw_a.decode("utf-8", "replace"))
+            jar_a = http.cookies.SimpleCookie()
+            jar_a.load(hdr_a["Set-Cookie"])
+            cookie_a = f"viz_sid={jar_a['viz_sid'].value}"
+
+            st_det, _, raw_det = self._http(
+                "GET", port, "/api/model_details?model=Single-CsvNoMeta", headers={"Cookie": cookie_a}
+            )
+            self.assertEqual(st_det, 200)
+            det = json.loads(raw_det)
+            self.assertTrue(det["is_uploaded"])
+            self.assertTrue(det["can_edit_metadata"])
+            self.assertFalse(det["metadata"]["has_metadata_file"])
+            self.assertIsNone(det["metadata"].get("model_name"))
+            self.assertIsNone(det["metadata"].get("methods"))
+            self.assertIsNone(det["metadata"].get("data_inputs"))
+            self.assertEqual(det["metadata"].get("model_contributors"), [])
+
+            # 2. Strict cross-session isolation on remote_flusight
+            cookie_b = "viz_sid=VisitorBSessionIsoToken999999"
+            st_ma, _, raw_ma = self._http("GET", port, "/api/next/manifest", headers={"Cookie": cookie_a})
+            st_mb, _, raw_mb = self._http("GET", port, "/api/next/manifest", headers={"Cookie": cookie_b})
+            self.assertEqual(st_ma, 200)
+            self.assertEqual(st_mb, 200)
+            self.assertIn("Single-CsvNoMeta", [m["id"] for m in json.loads(raw_ma)["models"]])
+            self.assertNotIn("Single-CsvNoMeta", [m["id"] for m in json.loads(raw_mb)["models"]])
+
+            st_det_b, _, _ = self._http("GET", port, "/api/model_details?model=Single-CsvNoMeta", headers={"Cookie": cookie_b})
+            self.assertEqual(st_det_b, 404)
+
+            st_fan_a, _, raw_fan_a = self._http(
+                "GET",
+                port,
+                "/api/next/fan?target=wk%20inc%20flu%20hosp&season=2025-2026&location=25&models=Single-CsvNoMeta",
+                headers={"Cookie": cookie_a},
+            )
+            st_fan_b, _, raw_fan_b = self._http(
+                "GET",
+                port,
+                "/api/next/fan?target=wk%20inc%20flu%20hosp&season=2025-2026&location=25&models=Single-CsvNoMeta",
+                headers={"Cookie": cookie_b},
+            )
+            self.assertEqual(st_fan_a, 200)
+            self.assertEqual(st_fan_b, 200)
+            hdr_len_a = struct.unpack("<I", raw_fan_a[4:8])[0]
+            hdr_len_b = struct.unpack("<I", raw_fan_b[4:8])[0]
+            self.assertIn("Single-CsvNoMeta", {m["id"] for m in json.loads(raw_fan_a[8:8 + hdr_len_a])["models"]})
+            self.assertNotIn("Single-CsvNoMeta", {m["id"] for m in json.loads(raw_fan_b[8:8 + hdr_len_b])["models"]})
+
+            # PreScore disk cache must NOT write scores for uploaded models
+            st_met_a, _, raw_met_a = self._http(
+                "GET",
+                port,
+                "/api/next/metrics?target=wk%20inc%20flu%20hosp&location=25&season=2025-2026&horizons=0&models=Single-CsvNoMeta,Test-ModelA",
+                headers={"Cookie": cookie_a},
+            )
+            self.assertEqual(st_met_a, 200)
+            self.assertIn("Single-CsvNoMeta", {r["model_id"] for r in json.loads(raw_met_a)["rankings"]})
+            st_met_b, _, raw_met_b = self._http(
+                "GET",
+                port,
+                "/api/next/metrics?target=wk%20inc%20flu%20hosp&location=25&season=2025-2026&horizons=0&models=Single-CsvNoMeta,Test-ModelA",
+                headers={"Cookie": cookie_b},
+            )
+            self.assertEqual(st_met_b, 200)
+            self.assertNotIn("Single-CsvNoMeta", {r["model_id"] for r in json.loads(raw_met_b)["rankings"]})
+
+            # 3. Synthetic ensemble combining uploaded model + hub model stays isolated to Session A
+            st_ens, _, raw_ens = self._http(
+                "POST",
+                port,
+                "/api/ensemble/create",
+                body=json.dumps({
+                    "name": "Ens With Uploaded",
+                    "method": "median",
+                    "models": ["Single-CsvNoMeta", "Test-ModelA"],
+                    "missing_policy": "flexible",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_ens, 200, raw_ens.decode("utf-8", "replace"))
+            ens_id = json.loads(raw_ens)["ensemble"]["id"]
+            st_mb2, _, raw_mb2 = self._http("GET", port, "/api/next/manifest", headers={"Cookie": cookie_b})
+            self.assertEqual(st_mb2, 200)
+            self.assertNotIn(ens_id, [m["id"] for m in json.loads(raw_mb2)["models"]])
+
+            # 4. Deferred .yml metadata attachment & replacement (+ invalid / oversized rejection)
+            st_meta_bad, _, _ = self._http(
+                "POST",
+                port,
+                "/api/web/models/metadata",
+                body=json.dumps({"hub_id": "remote_flusight", "model_id": "Single-CsvNoMeta", "content": ":\n  - ["}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_meta_bad, 422)
+
+            st_meta_big, _, _ = self._http(
+                "POST",
+                port,
+                "/api/web/models/metadata",
+                body=json.dumps({"hub_id": "remote_flusight", "model_id": "Single-CsvNoMeta", "content": "methods: " + ("a" * 70000)}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_meta_big, 413)
+
+            yml_v1 = "team_name: Custom Lab\nmodel_name: CsvModel\nmethods: Initial description\n"
+            st_meta_ok, _, raw_meta_ok = self._http(
+                "POST",
+                port,
+                "/api/web/models/metadata",
+                body=json.dumps({"hub_id": "remote_flusight", "model_id": "Single-CsvNoMeta", "content": yml_v1}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_meta_ok, 200, raw_meta_ok.decode("utf-8", "replace"))
+            det_ok = json.loads(raw_meta_ok)["details"]
+            self.assertTrue(det_ok["metadata"]["has_metadata_file"])
+            self.assertEqual(det_ok["metadata"]["team_name"], "Custom Lab")
+
+            # Other visitor cannot overwrite Session A's metadata
+            st_meta_b, _, _ = self._http(
+                "POST",
+                port,
+                "/api/web/models/metadata",
+                body=json.dumps({"hub_id": "remote_flusight", "model_id": "Single-CsvNoMeta", "content": yml_v1}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_b},
+            )
+            self.assertEqual(st_meta_b, 404)
+
+            # 5. Parquet without reference_date column -> extracts date from filename
+            pq_buf = io.BytesIO()
+            pl.DataFrame({
+                "target": ["wk inc flu hosp"],
+                "horizon": [0],
+                "location": ["25"],
+                "output_type": ["quantile"],
+                "output_type_id": [0.5],
+                "value": [17.0],
+            }).write_parquet(pq_buf)
+            st_pq, _, raw_pq = self._http(
+                "POST",
+                port,
+                "/api/web/upload-model?workspace=remote_flusight",
+                body=_pack_vzb1([("forecasts/2025-11-22-Single-Pq.parquet", pq_buf.getvalue())], compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Model-Name": "Single-PqFile",
+                    "Cookie": cookie_a,
+                },
+            )
+            self.assertEqual(st_pq, 201, raw_pq.decode("utf-8", "replace"))
+
+            # 6. csv.gz multi-round with date only in parent folder
+            gz_csv = gzip.compress(
+                b"target,horizon,location,output_type,output_type_id,value\n"
+                b"wk inc flu hosp,0,25,quantile,0.5,19.0\n"
+            )
+            st_gz, _, raw_gz = self._http(
+                "POST",
+                port,
+                "/api/web/upload-model?workspace=remote_flusight",
+                body=_pack_vzb1([("forecasts/2025-11-22/pred.csv.gz", gz_csv)], compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Model-Name": "Single-GzFolder",
+                    "Cookie": cookie_a,
+                },
+            )
+            self.assertEqual(st_gz, 201, raw_gz.decode("utf-8", "replace"))
+
+            # 7. 409 conflicts (hub model & session model) and 422 suggested_hub
+            for bad_name in ("Test-ModelA", "Single-CsvNoMeta"):
+                st_c, _, _ = self._http(
+                    "POST",
+                    port,
+                    "/api/web/upload-model?workspace=remote_flusight",
+                    body=_pack_vzb1([("forecasts/pred.csv", csv_body)], compress=True),
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Encoding": "gzip",
+                        "X-Viz-Upload": "1",
+                        "X-Viz-Model-Name": bad_name,
+                        "Cookie": cookie_a,
+                    },
+                )
+                self.assertEqual(st_c, 409)
+
+            st_sug, _, raw_sug = self._http(
+                "POST",
+                port,
+                "/api/web/upload-model?workspace=remote_flusight",
+                body=_pack_vzb1([("forecasts/metro.csv", metro_fc)], compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Model-Name": "WrongHub-Model",
+                    "Cookie": cookie_a,
+                },
+            )
+            self.assertEqual(st_sug, 422)
+            self.assertEqual(json.loads(raw_sug).get("suggested_hub", {}).get("id"), "remote_flu_metrocast")
+
+            # 8. Attaching metadata to a model inside caller-owned uploaded private hub
+            priv_entries = _sample_hub_entries()
+            st_ph, hdr_ph, raw_ph = self._http(
+                "POST",
+                port,
+                "/api/web/upload",
+                body=_pack_vzb1(priv_entries, compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Hub-Name": "PrivMetaHub",
+                    "Cookie": cookie_a,
+                },
+            )
+            self.assertEqual(st_ph, 201, raw_ph.decode("utf-8", "replace"))
+            priv_hid = json.loads(raw_ph)["hub"]["id"]
+            st_pm, _, raw_pm = self._http(
+                "POST",
+                port,
+                "/api/web/models/metadata",
+                body=json.dumps({
+                    "hub_id": priv_hid,
+                    "model_id": "Test-ModelA",
+                    "content": "team_name: EditedPrivTeam\nmodel_name: EditedPrivModel\n",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_pm, 200, raw_pm.decode("utf-8", "replace"))
+            self.assertEqual(json.loads(raw_pm)["details"]["metadata"]["team_name"], "EditedPrivTeam")
+
+            # 9. Delete endpoint & TTL reaper cleanup
+            st_del, _, raw_del = self._http(
+                "POST",
+                port,
+                "/api/web/models/delete",
+                body=json.dumps({"hub_id": "remote_flusight", "model_id": "Single-CsvNoMeta"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_a},
+            )
+            self.assertEqual(st_del, 200, raw_del.decode("utf-8", "replace"))
+            remaining_ids = {m["model_id"] for m in json.loads(raw_del)["uploaded_models"]}
+            self.assertNotIn("Single-CsvNoMeta", remaining_ids)
+
+            reaped = mgr.user_models.reap_expired(now=time.time() + mgr.web_config.ephem_ttl_seconds + 100.0)
+            self.assertGreaterEqual(reaped, 2)
+            st_after_reap, _, raw_after_reap = self._http("GET", port, "/api/web/status", headers={"Cookie": cookie_a})
+            self.assertEqual(st_after_reap, 200)
+            self.assertEqual(json.loads(raw_after_reap)["uploaded_models"], [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_security_audit_controls_and_isolation(self):
+        # 1. Pure ingest & YAML hardening: depth > 32, gzip bombs, Parquet column/row caps
+        deep_yaml = "\n".join(("  " * i) + f"k{i}:" for i in range(40)) + "\n" + ("  " * 40) + "leaf: 1\n"
+        with self.assertRaises(MetadataValidationError):
+            validate_metadata_yaml_text(deep_yaml)
+        with self.assertRaises(MetadataValidationError):
+            validate_metadata_yaml_text("a: " + ("[" * 40) + "1" + ("]" * 40))
+
+        bomb_gz = self._tmp / "bomb.csv.gz"
+        bomb_csv = b"reference_date,target,horizon,location,output_type,output_type_id,value\n" + (b"2025-11-22,wk inc flu hosp,0,25,quantile,0.5,10\n" * 200)
+        with gzip.open(bomb_gz, "wb") as gf:
+            gf.write(bomb_csv)
+        with self.assertRaises(SingleModelTooLargeError):
+            decompress_gzip_bounded(bomb_gz, bomb_gz.with_suffix(".out"), max_bytes=128)
+
+        wide_pq = self._tmp / "wide.parquet"
+        pl.DataFrame({f"c{i}": [1.0] for i in range(70)}).write_parquet(wide_pq)
+        with self.assertRaises(SingleModelTooLargeError):
+            inspect_parquet_limits(wide_pq, max_columns=64)
+
+        # 2. HTTP web-mode hardening: CSRF/Sec-Fetch-Site/Origin, CSP, HSTS, /next/tests 404,
+        # /api/remote/* restrictions, hashed manifest stamp, synthetic-as-constituent rejection, and no forecasts/ dir
+        self._seed_remote_flusight()
+        mgr, httpd, port = self._start_web_server({"VIZ_AUTO_SYNC": "0"})
+        try:
+            # Cross-origin Sec-Fetch-Site and mismatched Origin rejected on POST
+            st_sfs, _, _ = self._http(
+                "POST", port, "/api/ensemble/delete",
+                body=b"{}",
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            )
+            self.assertEqual(st_sfs, 403)
+            st_org, _, _ = self._http(
+                "POST", port, "/api/ensemble/delete",
+                body=b"{}",
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            self.assertEqual(st_org, 403)
+
+            # Security headers on GET (/next/ gives CSP object-src 'none'; HTTPS proxy header gives HSTS)
+            st_idx, hdr_idx, _ = self._http("GET", port, "/next/", headers={"X-Forwarded-Proto": "https"})
+            self.assertEqual(st_idx, 200)
+            self.assertIn("object-src 'none'", hdr_idx.get("Content-Security-Policy") or "")
+            self.assertIn("max-age=31536000", hdr_idx.get("Strict-Transport-Security") or "")
+            self.assertIsNone(hdr_idx.get("Access-Control-Allow-Methods"))
+
+            # Static test harness and internal /api/remote/{job,warnings} blocked in web mode
+            st_test_asset, _, _ = self._http("GET", port, "/next/tests/unit/api.test.mjs")
+            self.assertEqual(st_test_asset, 404)
+            st_rjob, _, _ = self._http("GET", port, "/api/remote/job?hub=flusight")
+            self.assertEqual(st_rjob, 403)
+            st_rwarn, _, _ = self._http("GET", port, "/api/remote/warnings?hub=flusight")
+            self.assertEqual(st_rwarn, 403)
+            st_rhubs, _, raw_rhubs = self._http("GET", port, "/api/remote/hubs")
+            self.assertEqual(st_rhubs, 200)
+            rhubs = json.loads(raw_rhubs)
+            for h in rhubs["hubs"]:
+                self.assertNotIn("warnings", h)
+                self.assertNotIn("local_path", h)
+
+            # Manifest stamp is hashed hex (never raw filesystem paths)
+            st_man, _, raw_man = self._http("GET", port, "/api/next/manifest")
+            self.assertEqual(st_man, 200)
+            man = json.loads(raw_man)
+            self.assertRegex(man.get("stamp", ""), r"^[a-f0-9]{16}$")
+
+            # Unlisted model traversal & invalid reference_date fail safely without probing paths
+            ctx = mgr.get_context("remote_flusight")
+            self.assertIsNone(ctx.loader.get_model_details("../etc/passwd"))
+            self.assertIsNone(ctx.loader.get_model_details("local:../../secret"))
+            self.assertIsNone(ctx.loader.load_forecast_file("Test-ModelA", "../../etc/passwd"))
+
+            # Synthetic-as-constituent rejected (400) + recursion cycle guard
+            st_e1, hdr_e1, raw_e1 = self._http(
+                "POST", port, "/api/ensemble/create",
+                body=json.dumps({"name": "BaseEns", "method": "median", "models": ["Test-ModelA", "Test-ModelB"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_e1, 200, raw_e1.decode("utf-8", "replace"))
+            ens_id = json.loads(raw_e1)["ensemble"]["id"]
+            jar = http.cookies.SimpleCookie()
+            jar.load(hdr_e1["Set-Cookie"])
+            cookie_ens = f"viz_sid={jar['viz_sid'].value}"
+            st_e2, _, _ = self._http(
+                "POST", port, "/api/ensemble/create",
+                body=json.dumps({"name": "NestedEns", "method": "median", "models": [ens_id, "Test-ModelA"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie_ens},
+            )
+            self.assertEqual(st_e2, 400)
+
+            # Uploaded single model stores only consolidated cache/*.parquet (no duplicate forecasts/ dir)
+            csv_body = (
+                "reference_date,target,horizon,target_end_date,location,output_type,output_type_id,value\n"
+                "2025-11-22,wk inc flu hosp,0,2025-11-22,25,quantile,0.5,24\n"
+            ).encode("utf-8")
+            st_up, _, raw_up = self._http(
+                "POST", port, "/api/web/upload-model?workspace=remote_flusight",
+                body=_pack_vzb1([("forecasts/pred.csv", csv_body)], compress=True),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "gzip",
+                    "X-Viz-Upload": "1",
+                    "X-Viz-Model-Name": "Consolidated-Only",
+                },
+            )
+            self.assertEqual(st_up, 201, raw_up.decode("utf-8", "replace"))
+            ephem_models_root = mgr.user_models.ephem_root
+            found_dirs = list(ephem_models_root.rglob("Consolidated-Only"))
+            self.assertEqual(len(found_dirs), 1)
+            self.assertTrue((found_dirs[0] / "cache" / "quantiles.parquet").is_file())
+            self.assertFalse((found_dirs[0] / "forecasts").exists())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

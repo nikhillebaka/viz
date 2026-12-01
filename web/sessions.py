@@ -26,6 +26,15 @@ from viz.web.bundle import (
     validate_hubverse_relpath,
 )
 from viz.web.config import WebConfig
+from viz.web.storage import (
+    TOUCH_INTERVAL_SECONDS as _TOUCH_INTERVAL_SECONDS,
+    TieredQuotaPool,
+    atomic_write_json as _atomic_write_json,
+    dir_bytes as _dir_bytes,
+    prune_empty_parents as _prune_empty_parents,
+    read_json as _read_json,
+    utcnow_iso as _utcnow_iso,
+)
 
 logger = logging.getLogger("viz.web.sessions")
 
@@ -33,7 +42,6 @@ EPHEM_PREFIX = "ephem_"
 USER_PREFIX = "user_"
 _HUB_ID_PATTERN = re.compile(r"^(ephem|user)_([a-f0-9]{12})_([a-z][a-z0-9_-]{0,23})$")
 _SAFE_SLUG_TAIL_LEN = 20
-_TOUCH_INTERVAL_SECONDS = 60.0
 
 
 def is_private_hub_id(hub_id: Optional[str]) -> bool:
@@ -41,49 +49,6 @@ def is_private_hub_id(hub_id: Optional[str]) -> bool:
     if not hub_id:
         return False
     return bool(_HUB_ID_PATTERN.match(hub_id.strip()))
-
-
-def _utcnow_iso(ts: Optional[float] = None) -> str:
-    dt = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _dir_bytes(path: Path) -> int:
-    total = 0
-    if not path.exists():
-        return 0
-    for root, _, files in os.walk(path):
-        for fn in files:
-            try:
-                total += (Path(root) / fn).stat().st_size
-            except OSError:
-                pass
-    return total
-
-
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-        os.replace(tmp, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
-def _read_json(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
 
 
 def _short_slug(name: str, existing: List[str]) -> str:
@@ -179,13 +144,20 @@ class WebWorkspaceStore:
         data_dir: Path,
         cfg: WebConfig,
         on_evict: Optional[Callable[[str], None]] = None,
+        on_maintenance: Optional[Callable[[float], None]] = None,
+        on_delete_hub: Optional[Callable[[str], None]] = None,
+        *,
+        quota_pool: Optional[TieredQuotaPool] = None,
     ):
         self.data_dir = Path(data_dir).resolve()
         self.cfg = cfg
-        self.ephem_root = (cfg.scratch_dir / "ephem").resolve()
-        self.users_root = (self.data_dir / "users").resolve()
+        self._quota = quota_pool or TieredQuotaPool(self.data_dir, cfg)
+        self.ephem_root = self._quota.hub_ephem_root
+        self.users_root = self._quota.hub_users_root
         self._on_evict = on_evict
-        self._global_lock = threading.RLock()
+        self._on_maintenance = on_maintenance
+        self._on_delete_hub = on_delete_hub
+        self._global_lock = self._quota.lock
         self._meta_lock = threading.Lock()
         self._item_locks: Dict[str, threading.Lock] = {}
         self._last_touch: Dict[str, float] = {}
@@ -299,7 +271,7 @@ class WebWorkspaceStore:
                             age = ts - ent.stat().st_mtime
                         except OSError:
                             continue
-                        if max_age_seconds <= 0.0 or age >= max_age_seconds:
+                        if eff_age <= 0.0 or age >= eff_age:
                             shutil.rmtree(ent, ignore_errors=True) if ent.is_dir() else ent.unlink(missing_ok=True)
                             cleaned += 1
         return cleaned
@@ -330,7 +302,7 @@ class WebWorkspaceStore:
             now = time.time()
             try:
                 self.reap_expired(now=now)
-                self.cleanup_leftovers(max_age_seconds=900.0, now=now)
+                self.cleanup_leftovers(now=now)
                 self._prune_bookkeeping()
             except Exception as exc:
                 logger.warning("Ephemeral workspace reaper error: %s", exc)
@@ -464,16 +436,16 @@ class WebWorkspaceStore:
                     if ws_dir.is_dir() and ws_dir not in own_evict_dirs:
                         all_ws.append((ws_dir, _read_json(ws_dir / "meta.json") or {}, _dir_bytes(ws_dir)))
         if client_ip_hash:
-            ip_used = sum(b for _, m, b in all_ws if m.get("client_ip_hash") == client_ip_hash)
+            ip_used = self._quota.ephem_ip_bytes(client_ip_hash, exclude_hub_dirs=own_evict_dirs)
             if ip_used + incoming_bytes > self.cfg.ephem_max_bytes_per_ip:
                 raise RateLimitExceededError(
                     "Temporary upload storage quota reached for your address; delete an existing temporary hub or wait for it to expire."
                 )
 
-        # 3. Global scratch budget. Other sessions' hubs are only reclaimed once they have been idle
-        #    for a while (oldest first); recently used hubs are never evicted for someone else.
+        # 3. Global scratch budget across hubs + uploaded models.
         staging_bytes = self._staging_bytes(exclude=exclude_staging_dir)
-        total = sum(b for _, _, b in all_ws) + staging_bytes
+        own_evict_bytes = sum(b for _, _, b in own_evict)
+        total = max(0, self._quota.total_ephem_bytes() - own_evict_bytes) + staging_bytes
         reclaim: List[Tuple[Path, Dict[str, Any], int]] = []
         if total + incoming_bytes > self.cfg.ephem_max_total_bytes:
             idle_cutoff = ts - EPHEM_RECLAIM_IDLE_SECONDS
@@ -504,25 +476,18 @@ class WebWorkspaceStore:
                 self._drop_workspace_dir(d, None)
 
     def _enforce_user_quota(self, owner_dir: Path, incoming_bytes: int) -> None:
-        if self.users_root.is_dir():
-            total_users_bytes = _dir_bytes(self.users_root)
-            if total_users_bytes + incoming_bytes > self.cfg.users_max_total_bytes:
-                raise StorageBudgetExceededError(
-                    "Server persistent hub storage is full; please contact an administrator or use temporary storage."
-                )
-        if not owner_dir.is_dir():
-            if incoming_bytes > self.cfg.user_quota_bytes:
-                raise UploadTooLargeError(
-                    f"Upload ({incoming_bytes // (1024 * 1024)} MB) exceeds per-account storage quota "
-                    f"({self.cfg.user_quota_bytes // (1024 * 1024)} MB)."
-                )
-            return
-        own = self._scan_owner_dirs(owner_dir)
-        if len(own) >= self.cfg.user_max_hubs:
-            raise UploadTooLargeError(
-                f"Account limit reached ({self.cfg.user_max_hubs} saved hubs). Delete an existing saved hub first."
+        total_users_bytes = self._quota.total_persistent_bytes()
+        if total_users_bytes + incoming_bytes > self.cfg.users_max_total_bytes:
+            raise StorageBudgetExceededError(
+                "Server persistent hub storage is full; please contact an administrator or use temporary storage."
             )
-        used = sum(_dir_bytes(d) for d, _ in own)
+        if owner_dir.is_dir():
+            own = self._scan_owner_dirs(owner_dir)
+            if len(own) >= self.cfg.user_max_hubs:
+                raise UploadTooLargeError(
+                    f"Account limit reached ({self.cfg.user_max_hubs} saved hubs). Delete an existing saved hub first."
+                )
+        used = self._quota.user_persistent_bytes(owner_dir.name)
         if used + incoming_bytes > self.cfg.user_quota_bytes:
             raise UploadTooLargeError(
                 f"Account storage quota ({self.cfg.user_quota_bytes // (1024 * 1024)} MB) exceeded. "
@@ -563,6 +528,11 @@ class WebWorkspaceStore:
         if hub_id and self._on_evict is not None:
             try:
                 self._on_evict(hub_id)
+            except Exception:
+                pass
+        if hub_id and self._on_delete_hub is not None:
+            try:
+                self._on_delete_hub(hub_id)
             except Exception:
                 pass
         shutil.rmtree(ws_dir, ignore_errors=True)
@@ -750,8 +720,8 @@ class WebWorkspaceStore:
                         str(meta.get("owner_hash") or ""), identity.user.user_hash
                     ):
                         continue
-                    used_user_bytes += _dir_bytes(ws_dir)
                     user_items.append(self._public_summary(meta, ws_dir, now=ts))
+            used_user_bytes = self._quota.user_persistent_bytes(identity.user.user_hash)
 
         return {
             "ephemeral": ephem_items,
@@ -770,6 +740,33 @@ class WebWorkspaceStore:
         with self._lock_for(hub_id):
             self._drop_workspace_dir(ws_dir, hub_id)
         return True
+
+    def write_hub_metadata(
+        self,
+        hub_id: str,
+        identity: RequestIdentity,
+        model_id: str,
+        raw_text: str,
+        loader: Any,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Persist validated YAML metadata for a writable model inside an owned private uploaded hub."""
+        ts = time.time() if now is None else float(now)
+        located = self._locate_workspace_dir(hub_id, identity)
+        if located is None:
+            return None
+        ws_dir, meta, _ = located
+        with self._lock_for(hub_id):
+            details = loader.save_model_metadata(model_id, raw_text)
+            if details is None:
+                return None
+            meta["last_accessed_at"] = ts
+            if str(meta.get("tier") or "ephem") == "ephem":
+                meta["expires_at"] = ts + self.cfg.ephem_ttl_seconds
+            meta["extracted_bytes"] = _dir_bytes(ws_dir)
+            _atomic_write_json(ws_dir / "meta.json", meta)
+            return details
 
     # ---- maintenance ------------------------------------------------------------------------------
 
@@ -812,6 +809,11 @@ class WebWorkspaceStore:
                         sess_dir.rmdir()
                 except OSError:
                     pass
+        if self._on_maintenance is not None:
+            try:
+                self._on_maintenance(ts)
+            except Exception:
+                pass
         return deleted
 
     def archive_cold_workspaces(self, *, now: Optional[float] = None) -> int:

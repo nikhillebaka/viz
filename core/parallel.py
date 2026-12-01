@@ -6,6 +6,7 @@ Results always come back in input order, so every caller builds its dicts and li
 same order as a plain loop would. Set VIZ_THREADS=1 to run everything sequentially.
 """
 
+import contextvars
 import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable, List, Tuple, TypeVar
@@ -36,9 +37,14 @@ def ordered_map(fn: Callable[[T], R], items: Iterable[T]) -> List[R]:
     n = min(worker_count(), len(items))
     if n <= 1:
         return [fn(x) for x in items]
+    base_ctx = contextvars.copy_context()
+
+    def _run_in_ctx(item: T) -> R:
+        return base_ctx.copy().run(fn, item)
+
     # A fresh pool per call: nested calls can never deadlock waiting on a shared, exhausted pool.
     with ThreadPoolExecutor(max_workers=n, thread_name_prefix="viz-worker") as pool:
-        return list(pool.map(fn, items))
+        return list(pool.map(_run_in_ctx, items))
 
 
 def ordered_map_outcomes(fn: Callable[[T], R], items: Iterable[T]) -> List[Tuple[bool, object]]:

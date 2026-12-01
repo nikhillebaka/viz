@@ -19,6 +19,8 @@ from typing import Callable, Dict, List, Optional, Set, Tuple, Any
 
 import polars as pl
 
+from viz.core.ingest import validate_safe_model_segment
+from viz.core.overlay import current_overlay
 from viz.core.parallel import ordered_map
 from viz.core.truth import (
     ADMISSIONS_KEYS,
@@ -382,12 +384,18 @@ class ParquetCacheManager:
         """Split a hub model key like 'flusight:UMass-flusion' into (hub_id, model). None for other models."""
         if not self.include_remote or ":" not in model_id:
             return None
-        hub_id, _, name = model_id.partition(":")
-        if hub_id in ("local", "synthetic", "merged") or not name or "/" in name or "\\" in name or name.startswith("."):
-            return None
-        if hub_id not in self.active_remote_hub_ids():
-            return None
-        return hub_id, name
+        if ":" in model_id:
+            hub_id, _, name = model_id.partition(":")
+            if hub_id in ("local", "synthetic", "merged"):
+                return None
+            try:
+                validate_safe_model_segment(name)
+            except ValueError:
+                return None
+            if hub_id not in self.active_remote_hub_ids():
+                return None
+            return hub_id, name
+        return None
 
     def merged_key(self, model_id: str) -> Optional[Tuple[str, str]]:
         """Split a virtual deduplicated union key 'merged:<hub_id>:<model>' into (hub_id, model)."""
@@ -395,7 +403,11 @@ class ParquetCacheManager:
             return None
         rest = model_id[7:]
         hub_id, _, name = rest.partition(":")
-        if not hub_id or not name or "/" in name or "\\" in name or name.startswith("."):
+        if not hub_id:
+            return None
+        try:
+            validate_safe_model_segment(name)
+        except ValueError:
             return None
         if hub_id not in self.active_remote_hub_ids():
             return None
@@ -475,6 +487,31 @@ class ParquetCacheManager:
                 tmp_meta.unlink(missing_ok=True)
             return dest_pq
 
+    @staticmethod
+    def _safe_child_dir(root: Path, segment: str) -> Optional[Path]:
+        """Resolve `root / segment` strictly inside `root`, rejecting traversal or invalid segments."""
+        try:
+            clean = validate_safe_model_segment(segment)
+            root_resolved = root.resolve()
+            cand = (root_resolved / clean).resolve()
+            if cand.parent != root_resolved:
+                return None
+            return cand
+        except (ValueError, OSError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _safe_cache_stem(dest_dir: Path, stem: str) -> Optional[str]:
+        """Validate cache filename stem so `dest_dir / f'{stem}.parquet'` cannot escape `dest_dir`."""
+        try:
+            clean = validate_safe_model_segment(stem)
+            dest_resolved = dest_dir.resolve()
+            if (dest_resolved / f"{clean}.parquet").resolve().parent != dest_resolved:
+                return None
+            return clean
+        except (ValueError, OSError, RuntimeError):
+            return None
+
     def _resolve_model_paths(self, model_id: str, is_local: bool = False) -> Optional[Tuple[Path, Path, str, Optional[Tuple[str, str]], bool]]:
         """Resolve `(source_dir, dest_dir, file_stem, hub_tuple_or_None, is_local)` for a model."""
         hub = self.hub_key(model_id)
@@ -484,21 +521,29 @@ class ParquetCacheManager:
                 return None
             dest_dir = self.hub_models_cache_dir / hub[0]
             dest_dir.mkdir(parents=True, exist_ok=True)
-            return source_dir, dest_dir, hub[1], hub, False
+            stem = self._safe_cache_stem(dest_dir, hub[1])
+            if stem is None:
+                return None
+            return source_dir, dest_dir, stem, hub, False
 
         if model_id.startswith("local:"):
             model_id, is_local = model_id[6:], True
-        source_dir = (self.local_output_dir if is_local else self.model_output_dir) / model_id
-        if not source_dir.exists() or not source_dir.is_dir():
-            alt_dir = (self.model_output_dir if is_local else self.local_output_dir) / model_id
-            if alt_dir.exists() and alt_dir.is_dir():
+        clean_id = self._safe_cache_stem(self.local_models_cache_dir if is_local else self.models_cache_dir, model_id)
+        if clean_id is None:
+            return None
+        primary_root = self.local_output_dir if is_local else self.model_output_dir
+        alt_root = self.model_output_dir if is_local else self.local_output_dir
+        source_dir = self._safe_child_dir(primary_root, clean_id)
+        if source_dir is None or not source_dir.is_dir():
+            alt_dir = self._safe_child_dir(alt_root, clean_id)
+            if alt_dir is not None and alt_dir.is_dir():
                 source_dir = alt_dir
                 is_local = not is_local
             else:
                 return None
         dest_dir = self.local_models_cache_dir if is_local else self.models_cache_dir
         dest_dir.mkdir(parents=True, exist_ok=True)
-        return source_dir, dest_dir, model_id, None, is_local
+        return source_dir, dest_dir, clean_id, None, is_local
 
     @staticmethod
     def _atomic_write_parquet(df: pl.DataFrame, dest: Path):
@@ -594,6 +639,10 @@ class ParquetCacheManager:
         Thread-safe with per-model locking and atomic filesystem replacement.
         """
         from viz.core.ingest import NormalizationError, normalize_forecast_frame
+
+        overlay = current_overlay()
+        if overlay.get(model_id) is not None:
+            return overlay.parquet_path(model_id, "quantiles")
 
         merged = self.merged_key(model_id)
         if merged is not None:
@@ -735,9 +784,10 @@ class ParquetCacheManager:
                     self.warning_registry.add_warning(model_id, msg)
                     continue
                 except Exception as exc:
-                    msg = f"Failed to parse forecast file '{f.name}' for model '{model_id}': {exc}"
-                    logger.warning(msg)
-                    self.warning_registry.add_warning(model_id, msg)
+                    logger.warning("Failed to parse forecast file '%s' for model '%s': %s", f.name, model_id, exc)
+                    self.warning_registry.add_warning(
+                        model_id, f"Failed to parse forecast file '{f.name}' for model '{model_id}'."
+                    )
                     continue
 
             if not q_dfs and not s_dfs and not p_dfs and not pk_dfs:
@@ -801,6 +851,9 @@ class ParquetCacheManager:
 
     def get_model_samples_parquet(self, model_id: str, is_local: bool = False) -> Optional[Path]:
         """Get or build consolidated weekly sample-trajectory Parquet (`<model>.samples.parquet`)."""
+        overlay = current_overlay()
+        if overlay.get(model_id) is not None:
+            return overlay.parquet_path(model_id, "samples")
         merged = self.merged_key(model_id)
         if merged is not None:
             return self._get_merged_artifact(
@@ -813,17 +866,21 @@ class ParquetCacheManager:
                 return None
             dest_dir = self.hub_models_cache_dir / hub[0]
             dest_dir.mkdir(parents=True, exist_ok=True)
+            stem = self._safe_cache_stem(dest_dir, hub[1])
+            if stem is None:
+                return None
             return self._consolidate_sidecar_parquets(
-                s_dir, dest_dir / f"{hub[1]}.samples.parquet", dest_dir / f"{hub[1]}.samples.meta.json", model_id, "samples"
+                s_dir, dest_dir / f"{stem}.samples.parquet", dest_dir / f"{stem}.samples.meta.json", model_id, "samples"
             )
         if not is_local and not model_id.startswith("local:"):
-            s_dir = self.base_dir / "sample-output" / model_id
-            if s_dir.is_dir():
+            s_dir = self._safe_child_dir(self.base_dir / "sample-output", model_id)
+            stem = self._safe_cache_stem(self.models_cache_dir, model_id) if s_dir is not None else None
+            if s_dir is not None and stem is not None and s_dir.is_dir():
                 self.models_cache_dir.mkdir(parents=True, exist_ok=True)
                 return self._consolidate_sidecar_parquets(
                     s_dir,
-                    self.models_cache_dir / f"{model_id}.samples.parquet",
-                    self.models_cache_dir / f"{model_id}.samples.meta.json",
+                    self.models_cache_dir / f"{stem}.samples.parquet",
+                    self.models_cache_dir / f"{stem}.samples.meta.json",
                     model_id,
                     "samples",
                 )
@@ -837,6 +894,9 @@ class ParquetCacheManager:
 
     def get_model_pmf_parquet(self, model_id: str, is_local: bool = False) -> Optional[Path]:
         """Get or build consolidated weekly PMF Parquet (`<model>.pmf.parquet`)."""
+        overlay = current_overlay()
+        if overlay.get(model_id) is not None:
+            return overlay.parquet_path(model_id, "pmf")
         merged = self.merged_key(model_id)
         if merged is not None:
             return self._get_merged_artifact(
@@ -849,17 +909,21 @@ class ParquetCacheManager:
                 return None
             dest_dir = self.hub_models_cache_dir / hub[0]
             dest_dir.mkdir(parents=True, exist_ok=True)
+            stem = self._safe_cache_stem(dest_dir, hub[1])
+            if stem is None:
+                return None
             return self._consolidate_sidecar_parquets(
-                p_dir, dest_dir / f"{hub[1]}.pmf.parquet", dest_dir / f"{hub[1]}.pmf.meta.json", model_id, "pmf"
+                p_dir, dest_dir / f"{stem}.pmf.parquet", dest_dir / f"{stem}.pmf.meta.json", model_id, "pmf"
             )
         if not is_local and not model_id.startswith("local:"):
-            p_dir = self.base_dir / "pmf-output" / model_id
-            if p_dir.is_dir():
+            p_dir = self._safe_child_dir(self.base_dir / "pmf-output", model_id)
+            stem = self._safe_cache_stem(self.models_cache_dir, model_id) if p_dir is not None else None
+            if p_dir is not None and stem is not None and p_dir.is_dir():
                 self.models_cache_dir.mkdir(parents=True, exist_ok=True)
                 return self._consolidate_sidecar_parquets(
                     p_dir,
-                    self.models_cache_dir / f"{model_id}.pmf.parquet",
-                    self.models_cache_dir / f"{model_id}.pmf.meta.json",
+                    self.models_cache_dir / f"{stem}.pmf.parquet",
+                    self.models_cache_dir / f"{stem}.pmf.meta.json",
                     model_id,
                     "pmf",
                 )
@@ -886,6 +950,9 @@ class ParquetCacheManager:
         refreshed by the same fingerprint, so the weekly tables and their caches are never touched.
         Returns None when the model submitted no peak forecasts.
         """
+        overlay = current_overlay()
+        if overlay.get(model_id) is not None:
+            return overlay.parquet_path(model_id, "peak")
         merged = self.merged_key(model_id)
         if merged is not None:
             return self._get_merged_artifact(
@@ -895,29 +962,34 @@ class ParquetCacheManager:
         if hub is not None:
             source_dir = self.remote_store.peak_dir(*hub)
             dest_dir = self.hub_models_cache_dir / hub[0]
-            file_stem = hub[1]
+            file_stem = self._safe_cache_stem(dest_dir, hub[1])
+            if file_stem is None:
+                return None
         else:
             if model_id.startswith("local:"):
                 model_id, is_local = model_id[6:], True
+            clean_id = self._safe_cache_stem(self.models_cache_dir, model_id)
+            if clean_id is None:
+                return None
             if not is_local:
-                pk_dir = self.base_dir / "peak-output" / model_id
-                if pk_dir.is_dir():
+                pk_dir = self._safe_child_dir(self.base_dir / "peak-output", clean_id)
+                if pk_dir is not None and pk_dir.is_dir():
                     self.models_cache_dir.mkdir(parents=True, exist_ok=True)
                     return self._consolidate_sidecar_parquets(
                         pk_dir,
-                        self.models_cache_dir / f"{model_id}.peak.parquet",
-                        self.models_cache_dir / f"{model_id}.peak.meta.json",
+                        self.models_cache_dir / f"{clean_id}.peak.parquet",
+                        self.models_cache_dir / f"{clean_id}.peak.meta.json",
                         model_id,
                         "peak",
                     )
-            source_dir = (self.local_output_dir if is_local else self.model_output_dir) / model_id
-            if not source_dir.is_dir():
-                alt_dir = (self.model_output_dir if is_local else self.local_output_dir) / model_id
-                if not alt_dir.is_dir():
+            source_dir = self._safe_child_dir(self.local_output_dir if is_local else self.model_output_dir, clean_id)
+            if source_dir is None or not source_dir.is_dir():
+                alt_dir = self._safe_child_dir(self.model_output_dir if is_local else self.local_output_dir, clean_id)
+                if alt_dir is None or not alt_dir.is_dir():
                     return None
                 source_dir, is_local = alt_dir, not is_local
             dest_dir = self.local_models_cache_dir if is_local else self.models_cache_dir
-            file_stem = model_id
+            file_stem = clean_id
         if not source_dir.is_dir():
             return None
 

@@ -37,6 +37,17 @@
 .ms-links { margin: var(--space-8) 0 0; display: flex; flex-wrap: wrap; gap: var(--space-12); font-size: var(--text-small); }
 .ms-people { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--space-4); font-size: var(--text-small); color: var(--ink-secondary); }
 .ms-members { margin: var(--space-6) 0 0; display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-12); font-size: var(--text-small); }
+.ms-block-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-8); }
+.ms-block-head .sc-block-title { margin-bottom: var(--space-8); }
+.ms-meta-drop {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-8) var(--space-12);
+  padding: var(--space-8) var(--space-12);
+  border: var(--stroke-hairline) dashed var(--line-hairline);
+  border-radius: var(--radius-control);
+  font-size: var(--text-small); color: var(--ink-tertiary);
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+.ms-meta-drop.is-drag { border-color: var(--accent); background: var(--fill-hover); color: var(--ink-primary); }
 /* the old row's facts line repeats About: not shown here */
 .ms-blocks .sc-block:has(> .sc-facts) { display: none; }
 

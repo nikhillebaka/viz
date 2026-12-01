@@ -8,10 +8,11 @@ import { h, safeHref } from "../lib/dom.js";
 import { openPopover } from "../ui/floating.js";
 import { icon, toast } from "../ui/controls.js";
 import { clearAllCaches, forgetManifest, isPrivateHubId, loadCatalog, loadWebStatus } from "../lib/api.js";
+import { createWebUploadCallbacks } from "../lib/webApi.js";
 import { fmtDay } from "../lib/format.js";
 import { parseIso } from "../lib/scale.js";
 import { getJSON, postJSON, fmtBytes, fmtAgo, reloadSoon, loadWarningSummary } from "./More.js";
-import { isUploadBusy, renderWebUploadSection } from "./WebUpload.js";
+import { isUploaderActive, renderWebUploadSection } from "./WebUpload.js";
 
 const POLL_MS = 700;
 const ARM_MS = 3500;
@@ -279,6 +280,7 @@ export async function openHubs(anchor, ctx = {}) {
   let webStatus = null;
   const aliasOpen = new Set();
   let autoExpandedAmbiguous = false;
+  let pendingInitialTab = ctx.initialUploadTab || null;
   browserOpen = false;
 
   const list = h("div", { class: "mo-hubs" });
@@ -306,9 +308,10 @@ export async function openHubs(anchor, ctx = {}) {
   addBtn.addEventListener("click", add);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
 
+  let webPollTimer = 0;
   const layer = openPopover(anchor, {
     title: "Data sources", placement: "bottom-end", width: 480, className: "mo-panel mo-sources",
-    onClose() { render = null; },
+    onClose() { clearTimeout(webPollTimer); webPollTimer = 0; render = null; },
     content(body) {
       body.append(localBox, remoteBox);
     },
@@ -383,51 +386,45 @@ export async function openHubs(anchor, ctx = {}) {
         localBox.replaceChildren(h("div", { class: "mo-note" }, "Loading workspace…"));
         return;
       }
-      // keep the uploader (its progress and Cancel) in place while an upload runs; it redraws itself
-      if (isUploadBusy() && localBox.querySelector(".mo-upload-wrap")) return;
+      // keep the uploader (its progress, Cancel, open folder dialog, or staged model form) in place across polls
+      if (isUploaderActive() && localBox.querySelector(".mo-upload-wrap")) return;
       const refreshWeb = async () => {
         webStatus = await loadWebStatus().catch(() => webStatus);
         render?.();
       };
+      const initialTab = pendingInitialTab;
+      pendingInitialTab = null;
+      const hubOptions = (webStatus?.scheduler?.hubs || [])
+        .filter((x) => x.synced)
+        .map((x) => ({ id: `remote_${x.id}`, label: x.label || x.id }));
+      const existingModelsByHub = currentHubId
+        ? { [currentHubId]: (manifest.models || []).map((m) => m.id) }
+        : {};
       localBox.replaceChildren(renderWebUploadSection({
         webStatus,
         currentHubId,
-        onOpenHub: (id) => openHubById(id, refreshWeb),
-        onUploaded: async (res, meta) => {
-          const id = res?.hub?.id;
-          clearAllCaches();
-          await activeCtx?.reloadCatalog?.().catch(() => {});
-          if (meta?.detached || !render) {
-            toast(`${res?.hub?.label || "Hub"} · ready`, {
-              duration: 8000,
-              action: id ? { label: "Open", onClick: () => openHubById(id) } : undefined,
-            });
-            return;
-          }
-          toast(`${res?.hub?.label || "Hub"} · ready`);
-          if (id) {
-            await openHubById(id, refreshWeb);
-            return;
-          }
-          await refreshWeb();
-        },
-        onDeleteHub: async (id) => {
-          const r = await postJSON("/api/web/workspaces/delete", { id });
-          toast("Uploaded hub removed");
-          clearAllCaches();
-          await activeCtx?.reloadCatalog?.().catch(() => {});
-          if (id === currentHubId) {
-            location.assign("/next/");
-            return;
-          }
-          if (webStatus && r?.workspaces) webStatus = { ...webStatus, workspaces: r.workspaces };
-          else webStatus = await loadWebStatus().catch(() => webStatus);
-          render?.();
-        },
-        onCancelled: async () => {
-          await refreshWeb();
-          await activeCtx?.reloadCatalog?.().catch(() => {});
-        },
+        initialTab,
+        hubOptions,
+        existingModelsByHub,
+        ...createWebUploadCallbacks({
+          currentHubId,
+          activeCtx,
+          closeLayer: () => layer.close(false),
+          openHubById,
+          onRefresh: refreshWeb,
+          onStatusUpdated: async (r) => {
+            if (webStatus && (r?.uploaded_models || r?.workspaces)) {
+              webStatus = {
+                ...webStatus,
+                ...(r.uploaded_models ? { uploaded_models: r.uploaded_models } : {}),
+                ...(r.workspaces ? { workspaces: r.workspaces } : {}),
+              };
+            } else {
+              webStatus = await loadWebStatus().catch(() => webStatus);
+            }
+            render?.();
+          },
+        }),
       }));
       return;
     }
@@ -636,12 +633,15 @@ export async function openHubs(anchor, ctx = {}) {
       .map((r) => r.x);
 
     const sched = webStatus?.scheduler;
+    const autoSync = sched?.auto_sync !== false;
     const schedLabel = webMode && sched
       ? (sched.running
         ? "Auto-syncing…"
-        : sched.last_run
-          ? `Auto-synced · ${fmtAgo(sched.last_run)}`
-          : (sched.auto_sync ? `Auto-sync every ${sched.interval_hours} h` : null))
+        : !sched.auto_sync
+          ? "Auto-sync off"
+          : sched.last_run
+            ? `Auto-synced · ${fmtAgo(sched.last_run)}`
+            : `Auto-sync every ${sched.interval_hours} h`)
       : null;
 
     const remoteHead = h("div", { class: "c-section mo-section-gap" },
@@ -724,7 +724,8 @@ export async function openHubs(anchor, ctx = {}) {
     } else if (!visible.length) {
       list.replaceChildren(h("div", { class: "mo-note" }, remoteNoteText || "No public hubs configured."));
     } else {
-      list.replaceChildren(...visible.map((x) => hubBlock(x, { isWeb: webMode })));
+      const isPrivateActive = isPrivateHubId(currentHubId);
+      list.replaceChildren(...visible.map((x) => hubBlock(x, { isWeb: webMode, autoSync, isPrivateActive, compatById: manifest.hubById })));
     }
     remoteBox.replaceChildren(...[
       remoteHead,
@@ -746,11 +747,36 @@ export async function openHubs(anchor, ctx = {}) {
   render();
 
   if (isWeb) {
+    let lastSyncedCount = -1;
+    const pollWeb = async () => {
+      clearTimeout(webPollTimer);
+      webPollTimer = 0;
+      if (!render) return;
+      const ws = await loadWebStatus()
+        .catch((err) => { remoteNoteText = `Couldn't load web status · ${err.message}`; return null; });
+      if (!render) return;
+      if (ws) {
+        webStatus = ws;
+        const syncedN = (ws.scheduler?.hubs || []).filter((x) => x.synced).length;
+        if (lastSyncedCount >= 0 && syncedN > lastSyncedCount) {
+          loadCatalog(true).then((c) => {
+            if (!c) return;
+            catalog = c;
+            if (activeCtx) activeCtx.catalog = c;
+          }).catch(() => {});
+        }
+        lastSyncedCount = syncedN;
+      }
+      localBusy = false;
+      remoteBusy = false;
+      render?.();
+      const s = webStatus?.scheduler;
+      if (render && (s?.running || (s?.auto_sync && (s.hubs || []).some((x) => !x.synced && !x.error)))) {
+        webPollTimer = setTimeout(pollWeb, 3500);
+      }
+    };
     await Promise.all([
-      loadWebStatus()
-        .then((ws) => { webStatus = ws; })
-        .catch((err) => { remoteNoteText = `Couldn't load web status · ${err.message}`; })
-        .finally(() => { localBusy = false; remoteBusy = false; render?.(); }),
+      pollWeb(),
       (catalog ? Promise.resolve(catalog) : loadCatalog())
         .then((c) => { if (c) catalog = c; })
         .catch(() => {}),
@@ -854,20 +880,21 @@ function renderBrowser(snap, { onNavigate, onConnect, currentHubId }) {
     snap.truncated ? h("div", { class: "mo-note" }, "Showing first entries · type a full path above to jump directly") : null);
 }
 
-function hubBlock(x, { isWeb = false } = {}) {
+function hubBlock(x, { isWeb = false, autoSync = true, isPrivateActive = false, compatById = null } = {}) {
   const busy = isWeb ? false : running(x), anyBusy = isWeb ? false : (hubs.some(running) || !!batchState?.running);
   const compatible = x.compatible !== false;
   const isActiveRemote = activeRemoteHubId === x.id;
   if (isWeb) {
-    const state = isActiveRemote ? "Active" : x.syncing ? "Updating" : "";
-    const stateCls = isActiveRemote ? "is-live" : x.syncing ? "is-syncing" : "";
+    const isCompatLive = isPrivateActive && x.synced && compatById?.get(x.id)?.compatible !== false;
+    const state = isActiveRemote ? "Active" : x.syncing ? "Syncing" : !x.synced ? (x.error ? "Sync error" : autoSync ? "Queued" : "Not synced") : isCompatLive ? "Live" : "";
+    const stateCls = (isActiveRemote || isCompatLive) ? "is-live" : x.syncing ? "is-syncing" : (!x.synced && x.error) ? "is-failed" : "";
     const meta = x.synced
       ? [
         plural(x.models || 0, "model"),
         x.latest_round ? `latest ${day(x.latest_round)}` : null,
         x.last_sync ? `updated ${fmtAgo(x.last_sync)}` : null,
       ].filter(Boolean).join(" · ")
-      : ([x.geography, x.description].filter(Boolean).join(" · ") || "Waiting for initial sync");
+      : (x.error || [x.geography, x.description].filter(Boolean).join(" · ") || "Waiting for initial sync");
     const openLink = (x.synced && !isActiveRemote)
       ? h("button", { type: "button", class: "c-link mo-web-act", onclick: () => openRemoteHub(x.id) }, "Open")
       : null;

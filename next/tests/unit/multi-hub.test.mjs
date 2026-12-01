@@ -6,7 +6,7 @@ import { classifyHubGeo } from "../../geo/picker_geo.js";
 import { targetHorizons, scopeOf } from "../../sections/scope.js";
 import { scorePmfDistribution, verticalPmfSegments, PMF_TABLE_SORTS, sortPmfRows } from "../../features/PmfView.js";
 import { parseUrl, writeUrl, defaults, targetDimSpecs, defaultDims, isCategoricalTarget } from "../../features/url.js";
-import { buildTargetMenuGroups } from "../../features/TargetMenu.js";
+import { buildTargetMenuGroups, findCatalogPlace, mapPlaceLocation } from "../../features/TargetMenu.js";
 import { matchCatalogPlaces } from "../../features/LocationPicker.js";
 import { findRateChangeTarget } from "../../sections/rate_change/index.js";
 import { formatStreamValue, GLOBE_ZOOM } from "../../features/GlobeView.js";
@@ -433,5 +433,72 @@ describe("Phase 3 multi-hub frontend helpers", () => {
     assert.ok(z.METRO_INITIAL < z.MAX);
     assert.ok(z.METRO_FADE_START >= 4.5);
     assert.ok(z.METRO_PICK >= 5.0);
+  });
+
+  it("findCatalogPlace, mapPlaceLocation, and buildTargetMenuGroups resolve private uploaded hubs via canonical_id", () => {
+    const privMan = indexManifest({
+      hub_id: "ephem_abc123",
+      default_target: "wk inc flu hosp",
+      locations: [{ id: "MA-Priv", name: "Massachusetts", abbr: "MA", canonical_id: "US:25", level: "state" }],
+      targets: [{ id: "wk inc flu hosp", label: "Flu hosp" }],
+      seasons: [{ id: "2025-2026", rounds: ["2025-11-22"] }],
+      models: [{ id: "Priv-M", abbr: "Priv-M" }],
+    });
+    const mcMan = indexManifest({
+      hub_id: "remote_flu_metrocast",
+      default_target: "Flu ED visits pct",
+      locations: [{ id: "massachusetts", name: "Massachusetts", abbr: "MA", canonical_id: "US:25", level: "state" }],
+      targets: [{ id: "Flu ED visits pct", label: "Flu ED pct" }],
+      seasons: [{ id: "2025-2026", rounds: ["2025-11-22"] }],
+      models: [{ id: "MC-M", abbr: "MC-M" }],
+    });
+    const catalog = {
+      hubs: [
+        { id: "remote_flu_metrocast", kind: "remote", model_count: 8, default_location: "massachusetts" },
+      ],
+      targets: [
+        {
+          key: "remote_flu_metrocast::Flu ED visits pct",
+          hub_id: "remote_flu_metrocast",
+          target_id: "Flu ED visits pct",
+          label: "Flu ED pct",
+          pathogen: "influenza",
+          pathogen_label: "Influenza",
+        },
+      ],
+      places: {
+        "US:25": {
+          key: "US:25",
+          name: "Massachusetts",
+          abbr: "MA",
+          level: "state",
+          hubs: [{ hub_id: "remote_flu_metrocast", location_id: "massachusetts" }],
+        },
+      },
+    };
+
+    const place = findCatalogPlace(catalog.places, "ephem_abc123", "MA-Priv", "US:25");
+    assert.equal(place?.key, "US:25");
+
+    // Switching from private hub (not in catalog.places) -> MetroCast maps MA-Priv via canonical US:25 -> massachusetts
+    const mappedToPublic = mapPlaceLocation(mcMan, catalog, "ephem_abc123", "MA-Priv", {
+      targetId: "Flu ED visits pct",
+      defaultLocation: "massachusetts",
+      prevCanonicalId: "US:25",
+    });
+    assert.equal(mappedToPublic, "massachusetts");
+
+    // Switching back from MetroCast -> private hub maps US:25 -> MA-Priv via canonical_id
+    const mappedToPrivate = mapPlaceLocation(privMan, catalog, "remote_flu_metrocast", "massachusetts", {
+      targetId: "wk inc flu hosp",
+      defaultLocation: "MA-Priv",
+      prevCanonicalId: "US:25",
+    });
+    assert.equal(mappedToPrivate, "MA-Priv");
+
+    // TargetMenu still surfaces public hubs matching the private hub location's canonical_id
+    const menuItems = buildTargetMenuGroups(catalog, privMan, "MA-Priv", "ephem_abc123", "wk inc flu hosp")
+      .filter((e) => e.type === "item");
+    assert.ok(menuItems.some((e) => e.hubId === "remote_flu_metrocast" && e.locationId === "massachusetts"));
   });
 });

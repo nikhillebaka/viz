@@ -1,6 +1,7 @@
 /* The page below the chart: a compact /next/ text tab rail switching one section at a time so
  * the page stays focused and uncluttered, plus conditional companion Rate change when available. */
 import { h, storage } from "../lib/dom.js";
+import { feedbackFooter } from "../lib/about.js";
 import { isCategoricalTarget } from "../features/url.js";
 import { findRateChangeTarget } from "./rate_change/index.js";
 import { hasSampleModels } from "./trajectories/model.js";
@@ -41,7 +42,7 @@ export function mountSections(root, ctx) {
   const wrap = h("div", { class: "app-sections" });
   const nav = h("nav", { class: "app-sec-nav", role: "tablist", "aria-label": "Sections" });
   const bodyWrap = h("div", { class: "app-sec-panels" });
-  wrap.append(nav, bodyWrap);
+  wrap.append(nav, bodyWrap, feedbackFooter());
   root.append(wrap);
 
   const panels = new Map();

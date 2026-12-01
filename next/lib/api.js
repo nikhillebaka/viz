@@ -138,14 +138,122 @@ export function indexManifest(json) {
     return (spans.find((s) => t >= s.r0 && t <= s.r1) || spans.find((s) => t >= s.s0 && t <= s.s1))?.id ?? null;
   }
 
-  /** "" for this hub's own models, "Local", a synced hub's short label, or "Ensemble" (built here). */
-  function sourceLabel(model) {
+  /**
+   * Canonical source descriptor for a model ID or manifest model entry.
+   * Eliminates repeated `m.source` branches across ModelPicker, ModelSheet, More, url, and scores.
+   * @param {object | string} model
+   */
+  function describeSource(model) {
     const m = typeof model === "string" ? modelById.get(model) : model;
-    if (!m) return "";
-    if (m.source === "local") return "Local";
-    if (m.source === "synthetic") return "Ensemble";
-    if (m.source === "hub") { const h = hubById.get(m.hub); return h?.short_label || h?.label || m.hub || ""; }
-    return "";
+    if (!m) {
+      return {
+        kind: "repo",
+        key: "repo",
+        label: "",
+        shortLabel: "",
+        pickerSection: "This repo",
+        sheetLabel: "This hub",
+        badge: null,
+        rank: 0,
+        isLocal: false,
+        isUploaded: false,
+        isSynthetic: false,
+        isPrivate: false,
+        editableMetadata: false,
+      };
+    }
+    const s = m.source || "repo";
+    if (s === "hub") {
+      const h = hubById.get(m.hub);
+      const hubName = h?.short_label || h?.label || m.hub || "";
+      const hubIdx = Math.max(0, (json.hubs || []).findIndex((x) => x.id === m.hub));
+      return {
+        kind: "hub",
+        key: `hub:${m.hub}`,
+        label: hubName,
+        shortLabel: hubName,
+        pickerSection: hubName || "Hub",
+        sheetLabel: hubName ? `${hubName} hub` : "Hub",
+        badge: null,
+        rank: 4 + hubIdx,
+        isLocal: false,
+        isUploaded: false,
+        isSynthetic: false,
+        isPrivate: false,
+        editableMetadata: false,
+      };
+    }
+    if (s === "local") {
+      return {
+        kind: "local",
+        key: "local",
+        label: "Local",
+        shortLabel: "Local",
+        pickerSection: "Local",
+        sheetLabel: "Local",
+        badge: null,
+        rank: 1,
+        isLocal: true,
+        isUploaded: false,
+        isSynthetic: false,
+        isPrivate: false,
+        editableMetadata: false,
+      };
+    }
+    if (s === "uploaded") {
+      return {
+        kind: "uploaded",
+        key: "uploaded",
+        label: "Uploaded",
+        shortLabel: "Uploaded",
+        pickerSection: "Your models",
+        sheetLabel: "Uploaded",
+        badge: "uploaded",
+        rank: 2,
+        isLocal: false,
+        isUploaded: true,
+        isSynthetic: false,
+        isPrivate: true,
+        editableMetadata: true,
+      };
+    }
+    if (s === "synthetic") {
+      return {
+        kind: "synthetic",
+        key: "synthetic",
+        label: "Ensemble",
+        shortLabel: "Ensemble",
+        pickerSection: "Combined here",
+        sheetLabel: "Ensemble",
+        badge: null,
+        rank: 3,
+        isLocal: true,
+        isUploaded: false,
+        isSynthetic: true,
+        isPrivate: json.mode === "web",
+        editableMetadata: false,
+      };
+    }
+    return {
+      kind: "repo",
+      key: "repo",
+      label: "",
+      shortLabel: "",
+      pickerSection: "This repo",
+      sheetLabel: "This hub",
+      badge: null,
+      rank: 0,
+      isLocal: false,
+      isUploaded: false,
+      isSynthetic: false,
+      isPrivate: isPrivateHubId(json.hub_id),
+      editableMetadata: false,
+    };
+  }
+
+  /** "" for this hub's own models, "Local", "Uploaded", a synced hub's short label, or "Ensemble" (built here). */
+  function sourceLabel(model) {
+    return describeSource(model).label;
   }
 
   /** The display name: the abbreviation; "team-abbr" when another id in `among` has the same
@@ -184,7 +292,7 @@ export function indexManifest(json) {
     modelById, hubById, seasonById,
     locationById: byId(json.locations),
     targetById: byId(json.targets),
-    allRounds, seasonOf, label, sourceLabel, baselineFor,
+    allRounds, seasonOf, label, sourceLabel, describeSource, baselineFor,
   };
 }
 

@@ -246,7 +246,7 @@ test("validateFolderSelection counts VZB1 framing toward the uncompressed limit"
 });
 
 test("validateFolderSelection checks saved-hub count and remaining quota for the persistent tier", () => {
-  const sum = summaryOf([["model-output/a/2025-01-01-a.csv", 60 * 1024 * 1024]]);
+  const sum = summaryOf([["model-output/a/2025-01-01-a.parquet", 60 * 1024 * 1024]]);
   const lim = { max_uncompressed_bytes: 1e9, user_max_hubs: 5 };
 
   const full = validateFolderSelection(sum, lim, { tier: "persistent", ownedCount: 5, usedBytes: 0, quotaBytes: 250 * 1024 * 1024 });
@@ -256,6 +256,10 @@ test("validateFolderSelection checks saved-hub count and remaining quota for the
   const noRoom = validateFolderSelection(sum, lim, { tier: "persistent", ownedCount: 1, usedBytes: 200 * 1024 * 1024, quotaBytes: 250 * 1024 * 1024 });
   assert.equal(noRoom.ok, false);
   assert.match(noRoom.error, /remaining account storage/);
+
+  // CSV forecast files compact on upload, so a large raw CSV folder is allowed through for server-side compaction
+  const largeCsv = summaryOf([["model-output/a/2025-01-01-a.csv", 150 * 1024 * 1024]]);
+  assert.equal(validateFolderSelection(largeCsv, lim, { tier: "persistent", ownedCount: 1, usedBytes: 200 * 1024 * 1024, quotaBytes: 250 * 1024 * 1024 }).ok, true);
 
   assert.equal(validateFolderSelection(sum, lim, { tier: "persistent", ownedCount: 1, usedBytes: 10, quotaBytes: 250 * 1024 * 1024 }).ok, true);
   // fields the status didn't expose are skipped

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 import polars as pl
 
+from viz.core.overlay import current_overlay
 from viz.core.parallel import ordered_map
 from viz.core.peaks import (
     default_window, observed_peak, peak_targets_for, score_size, score_timing, summarize_size, summarize_timing,
@@ -55,9 +56,17 @@ class PeakService:
             store.state_mtime() if self.loader.include_remote else 0.0,
             self.loader._compute_models_mtime(),
         )
+        overlay_peaks: Set[str] = set()
+        overlay = current_overlay()
+        if overlay.has_models:
+            for ent in overlay.models.values():
+                for p_t in (ent.meta or {}).get("peak_targets") or []:
+                    if p_t:
+                        overlay_peaks.add(str(p_t))
+
         cached = getattr(self, "_declared_cache", None)
         if cached is not None and cached[0] == stamp:
-            return cached[1]
+            return cached[1] | overlay_peaks
         declared: Set[str] = set()
         # Discover peak targets actually present in model peak outputs, peak parquets, or compatible remotes
         peak_dir = self.loader.base_dir / "peak-output"
@@ -72,7 +81,7 @@ class PeakService:
                                 declared.add(str(t))
                 except Exception:
                     pass
-        for mid, info in (self.loader.scan_models() or {}).items():
+        for mid, info in (self.loader.scan_models(include_overlays=False) or {}).items():
             for p_col_target in info.get("peak_targets") or []:
                 declared.add(str(p_col_target))
         cm = self.loader.cache_mgr
@@ -100,7 +109,7 @@ class PeakService:
                 for f in store.load_manifest(h).get("files", {}).values():
                     declared.update(f.get("peak_targets", []))
         self._declared_cache = (stamp, declared)
-        return declared
+        return declared | overlay_peaks
 
     # ---- forecasts --------------------------------------------------------------------------------------
 
@@ -110,14 +119,11 @@ class PeakService:
             return None
         models = models or getattr(self._tls, "models", None) or loader.scan_models()
         info = models.get(model_id)
-        if info is None and not model_id.startswith("local:"):
+        if info is None:
             return None
-        if info and info.get("source") == "hub":
+        if info.get("source") == "hub":
             return loader.cache_mgr.scan_model_peaks(model_id)
-        if info:  # what loader._resolve_model_id_and_local does, from the list already in hand
-            raw_id, is_local = info.get("raw_name", model_id), info.get("is_local", False)
-        else:
-            raw_id, is_local = model_id[6:], True  # an unlisted "local:" id
+        raw_id, is_local = info.get("raw_name", model_id), info.get("is_local", False)
         return loader.cache_mgr.scan_model_peaks(raw_id, is_local=is_local)
 
     def _rows(self, model_id: str, base_target: str, location: Optional[str] = None,

@@ -16,11 +16,24 @@ kind: Ingress
 metadata:
   name: hub-viz
   annotations:
-    # Compressed folder uploads up to 100 MB (app limit) plus framing headroom. Request buffering stays ON
-    # (the ingress-nginx default) so slow clients are absorbed by nginx instead of holding app upload slots.
-    nginx.ingress.kubernetes.io/proxy-body-size: "105m"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    # Compressed folder uploads up to 250 MB (app limit) plus framing headroom, and timeout headroom
+    # for large CSV-to-Parquet compaction. Request buffering stays ON (ingress-nginx default) so slow
+    # clients are absorbed by nginx instead of holding app upload slots.
+    nginx.ingress.kubernetes.io/proxy-body-size: "260m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "240"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "240"
+    nginx.ingress.kubernetes.io/hsts: "true"
+    nginx.ingress.kubernetes.io/hsts-max-age: "31536000"
+    nginx.ingress.kubernetes.io/hsts-include-subdomains: "true"
+    # If your ingress-nginx policy permits configuration-snippet annotations, strip client-supplied
+    # identity/proxy headers on non-login paths as defense in depth (the app already verifies
+    # X-Viz-Proxy-Secret and ignores X-Auth-Request-* outside /auth/login):
+    # nginx.ingress.kubernetes.io/configuration-snippet: |
+    #   proxy_set_header X-Viz-Proxy-Secret "";
+    #   proxy_set_header X-Auth-Request-User "";
+    #   proxy_set_header X-Auth-Request-Email "";
+    #   proxy_set_header X-Auth-Request-Preferred-Username "";
+    #   proxy_set_header X-Real-IP "";
     # If you use cert-manager:
     # cert-manager.io/cluster-issuer: letsencrypt
 spec:

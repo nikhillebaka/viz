@@ -35,8 +35,11 @@ test("the prototype's 14 cases", () => {
   assert.equal(ids(s), "a,b,z,p,q", "bulk select fills free slots only");
   s = S.setShowAll(s, true);
   assert.deepEqual(S.context(s), ["r", "t"], "show all: context is every selected model not charted");
+  assert.equal(s.baseline, false, "baseline starts off by default");
+  s = S.setBaseline(s, true);
+  assert.ok(!S.isSelected(s, "FluSight-baseline") && s.baseline === true, "baseline is a flag, never in the selection");
   s = S.setBaseline(s, false);
-  assert.ok(!S.isSelected(s, "FluSight-baseline") && s.baseline === false, "baseline is a flag, never in the selection");
+  assert.equal(s.baseline, false);
 });
 
 test("slots: first free; queue by seq; toggles", () => {
@@ -71,15 +74,15 @@ test("immutability: frozen values, inputs untouched, no-ops return the same valu
   assert.equal(S.chart(s0, "a"), s0);
   assert.equal(S.unchart(s0, "f"), s0);
   assert.equal(S.setShowAll(s0, false), s0);
-  assert.equal(S.setBaseline(s0, true), s0);
+  assert.equal(S.setBaseline(s0, false), s0);
   assert.throws(() => { "use strict"; s0.selected.push("x"); });
 });
 
 test("restoring from the URL", () => {
-  let s = S.fromLists({ selected: ["a", "b", "c", "d"], charted: ["c", null, "a"], showAll: true, baseline: false });
+  let s = S.fromLists({ selected: ["a", "b", "c", "d"], charted: ["c", null, "a"], showAll: true, baseline: true });
   assert.deepEqual(slots(s), { c: 0, a: 2 });
   assert.equal(s.showAll, true);
-  assert.equal(s.baseline, false);
+  assert.equal(s.baseline, true);
   assert.deepEqual([...s.taken].sort(), ["b", "d"], "free slots with uncharted selected: those were taken off");
   assert.deepEqual(S.chartedBySlot(s), ["c", null, "a"]);
   // deselecting a charted model refills nothing (the rest were taken off)

@@ -22,13 +22,14 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from core._bootstrap import ensure_viz_package
 
 APP_DIR = ensure_viz_package()
 
 from viz.core.config import VizConfig
+from viz.core.overlay import RequestOverlay, current_overlay, request_overlay_scope, reset_overlay, set_overlay
 from viz.core.paths import is_hub_dir
 from viz.core.synthetic_ensemble import SyntheticEnsembleConfig
 from viz.core.workspace import HubContext, HubManager
@@ -49,16 +50,26 @@ from viz.web.auth import (
     resolve_request_identity,
 )
 from viz.web.bundle import (
+    BundleStats,
     RateLimitExceededError,
+    SlidingWindowLimiter,
     StorageBudgetExceededError,
+    UploadConflictError,
     UploadIncompatibleError,
     UploadTimeoutError,
     UploadTooLargeError,
     UploadValidationError,
+    compact_uploaded_csvs,
+    extract_model_vzb1_stream,
     extract_vzb1_stream,
     validate_extracted_hub,
 )
 from viz.web.sessions import is_private_hub_id
+from viz.web.user_models import (
+    ingest_uploaded_model,
+    validate_metadata_yaml_text,
+    validate_model_id,
+)
 
 WEB_CSP_POLICY = (
     "default-src 'self'; "
@@ -67,6 +78,7 @@ WEB_CSP_POLICY = (
     "img-src 'self' data: blob:; "
     "font-src 'self'; "
     "connect-src 'self'; "
+    "object-src 'none'; "
     "frame-ancestors 'self'; "
     "base-uri 'self'; "
     "form-action 'self'"
@@ -89,6 +101,13 @@ logger = logging.getLogger("viz.server")
 NEXT_DIR = APP_DIR / "next"  # sole frontend served at /next/ (/ redirects there)
 _FALLBACK_SERVER_CFG = VizConfig(APP_DIR, app_dir=APP_DIR).get_server_config()
 MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MB cap on POST JSON payloads
+_MAX_ENSEMBLE_CREATE_PER_MIN = 20
+_ENSEMBLE_LIMITER = SlidingWindowLimiter(_MAX_ENSEMBLE_CREATE_PER_MIN, window_seconds=60.0)
+
+
+def _check_ensemble_create_rate(client_ip: str, *, now: Optional[float] = None) -> bool:
+    """Sliding-window per-IP rate limit for web-mode synthetic ensemble creation."""
+    return _ENSEMBLE_LIMITER.check_and_record(client_ip, now=now)
 
 HUB_MANAGER: Optional[HubManager] = None
 
@@ -160,6 +179,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         self._is_private_response: bool = False
         self._set_cookies: List[str] = []
         self._identity_cached: Optional[RequestIdentity] = None
+        self._overlay_token: Any = None
         super().__init__(*args, directory=str(NEXT_DIR), **kwargs)
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -168,7 +188,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def setup(self):
         try:
-            self.request.settimeout(15.0)
+            self.request.settimeout(5.0)
         except Exception:
             pass
         super().setup()
@@ -193,14 +213,16 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         wcfg = getattr(mgr, "web_config", None)
         hops = wcfg.trusted_proxy_hops if (mgr.mode == "web" and wcfg is not None) else 0
         if hops > 0:
-            xff = (self.headers.get("X-Forwarded-For") or "").strip()
-            if xff:
-                parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if hasattr(self.headers, "get_all"):
+                xff_vals = self.headers.get_all("X-Forwarded-For") or []
+            else:
+                raw_xff = self.headers.get("X-Forwarded-For")
+                xff_vals = [raw_xff] if raw_xff else []
+            joined = ",".join(v for v in xff_vals if v)
+            if joined:
+                parts = [p.strip() for p in joined.split(",") if p.strip()]
                 if parts:
                     return parts[-hops] if len(parts) >= hops else parts[0]
-            xri = (self.headers.get("X-Real-IP") or "").strip()
-            if xri:
-                return xri
         return self.client_address[0] if self.client_address else "unknown"
 
     def _request_identity(self) -> RequestIdentity:
@@ -212,28 +234,44 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._identity_cached = RequestIdentity(sid=None, sid_hash="", user=None)
         return self._identity_cached
 
+    def _ensemble_owner_for_request(self, identity: Optional[RequestIdentity] = None) -> Optional[str]:
+        mgr = self._mgr()
+        if mgr.mode != "web":
+            return None
+        ident = identity if identity is not None else self._request_identity()
+        if ident.user is not None:
+            return f"user:{ident.user.user_hash}"
+        if ident.sid_hash:
+            return f"sid:{ident.sid_hash}"
+        return ""
+
     def _add_set_cookie(self, value: str) -> None:
         self._set_cookies.append(value)
 
     def end_headers(self):
         mgr = self._mgr()
         origin = self.headers.get("Origin")
+        cors_emitted = False
         if mgr.mode == "web":
             wcfg = getattr(mgr, "web_config", None)
             allowed = list(wcfg.allowed_origins) if wcfg else []
             if origin and origin.rstrip("/") in [a.rstrip("/") for a in allowed]:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
+                cors_emitted = True
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
             self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
             self.send_header("Content-Security-Policy", WEB_CSP_POLICY)
+            if wcfg is not None and is_https_request(self.headers, wcfg):
+                self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         else:
             server_cfg = self._server_config()
             allowed = server_cfg.get("allowed_origins", ["*"])
             if "*" in allowed:
                 self.send_header("Access-Control-Allow-Origin", "*")
+                cors_emitted = True
             elif origin:
                 origin_clean = origin.rstrip("/")
                 is_match = False
@@ -250,12 +288,14 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 if is_match:
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
+                    cors_emitted = True
 
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, X-Viz-Hub, X-Viz-Upload, X-Viz-Hub-Name, X-Viz-Storage-Tier",
-        )
+        if cors_emitted or getattr(self, "command", "") == "OPTIONS":
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, X-Viz-Hub, X-Viz-Upload, X-Viz-Hub-Name, X-Viz-Model-Name, X-Viz-Storage-Tier",
+            )
         for cookie_hdr in self._set_cookies:
             self.send_header("Set-Cookie", cookie_hdr)
         self._set_cookies.clear()
@@ -285,7 +325,10 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_busy()
                 return
         try:
+            self._overlay_token = set_overlay(RequestOverlay(owner_key=self._ensemble_owner_for_request()))
             self._route_get()
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during GET %s", self.path)
         except Exception as exc:
             logger.exception("Internal error processing GET %s: %s", self.path, exc)
             self._send_json(
@@ -293,6 +336,9 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 status=500,
             )
         finally:
+            if self._overlay_token is not None:
+                reset_overlay(self._overlay_token)
+                self._overlay_token = None
             if not is_light and acquired and hasattr(srv, "release_api_slot"):
                 srv.release_api_slot(client_key=client_key)
 
@@ -307,7 +353,10 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_busy()
                 return
         try:
+            self._overlay_token = set_overlay(RequestOverlay(owner_key=self._ensemble_owner_for_request()))
             self._route_post()
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during POST %s", self.path)
         except _BodyTooLargeError as exc:
             self._send_json({"error": str(exc)}, status=413)
         except Exception as exc:
@@ -317,6 +366,9 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 status=500,
             )
         finally:
+            if self._overlay_token is not None:
+                reset_overlay(self._overlay_token)
+                self._overlay_token = None
             if acquired and hasattr(srv, "release_api_slot"):
                 srv.release_api_slot(client_key=client_key)
 
@@ -370,6 +422,26 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return h
         return None
 
+    def _bind_request_overlay(self, ctx: Optional[HubContext], mgr: HubManager) -> None:
+        if self._overlay_token is not None:
+            reset_overlay(self._overlay_token)
+            self._overlay_token = None
+        if ctx is None or mgr.mode != "web":
+            return
+        owner_key = self._ensemble_owner_for_request()
+        if mgr.user_models is None:
+            self._overlay_token = set_overlay(RequestOverlay(owner_key=owner_key, hub_id=ctx.hub_id))
+            return
+        identity = self._request_identity()
+        overlay = mgr.user_models.overlay_for(ctx.hub_id, identity)
+        if overlay.owner_key != owner_key:
+            overlay = overlay.with_owner(owner_key)
+        self._overlay_token = set_overlay(overlay)
+        if overlay.has_models:
+            self._is_private_response = True
+            if any(ent.tier == "ephem" for ent in overlay.models.values()):
+                self._refresh_ephem_cookie(identity, mgr)
+
     def _resolve_ctx(self, query: dict, allow_hub_param: bool = True) -> Optional[HubContext]:
         mgr = self._mgr()
         req_id = self._requested_hub_id(query, allow_hub_param=allow_hub_param)
@@ -384,8 +456,51 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._is_private_response = True
             if req_id.startswith("ephem_"):
                 self._refresh_ephem_cookie(identity, mgr)
-            return mgr.get_private_context(rec, storage_root)
-        return mgr.get_context(req_id)
+            ctx = mgr.get_private_context(rec, storage_root)
+            self._bind_request_overlay(ctx, mgr)
+            return ctx
+        ctx = mgr.get_context(req_id)
+        if ctx is not None and mgr.mode == "web":
+            if ctx.loader.ensemble_mgr.has_scoped_ensembles():
+                self._is_private_response = True
+                self._refresh_ephem_cookie(self._request_identity(), mgr)
+            self._bind_request_overlay(ctx, mgr)
+        return ctx
+
+    def _check_same_origin_post(self) -> bool:
+        """Reject cross-origin POST requests in web mode via Sec-Fetch-Site and Origin checks."""
+        mgr = self._mgr()
+        if mgr.mode != "web":
+            return True
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            self._send_json({"error": "Cross-origin POST rejected"}, status=403)
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_clean = origin.rstrip("/")
+            wcfg = getattr(mgr, "web_config", None)
+            allowed = [a.rstrip("/") for a in (wcfg.allowed_origins if wcfg else ())]
+            if origin_clean not in allowed:
+                parsed = urllib.parse.urlsplit(origin_clean)
+                host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip()
+                expected_scheme = "https" if (wcfg is not None and is_https_request(self.headers, wcfg)) else "http"
+                same_host = bool(
+                    host
+                    and parsed.netloc.lower() == host.lower()
+                    and parsed.scheme in ("http", "https")
+                    and (parsed.scheme == expected_scheme or parsed.hostname in ("127.0.0.1", "localhost"))
+                )
+                if not same_host:
+                    self._send_json({"error": "Cross-origin POST rejected"}, status=403)
+                    return False
+        return True
+
+    def _require_json_post(self) -> Optional[dict]:
+        if not self.headers.get("Content-Type", "").startswith("application/json"):
+            self._send_json({"error": "This endpoint requires 'Content-Type: application/json'"}, status=415)
+            return None
+        return self._read_json_body()
 
     def _require_ctx(self, query: dict, allow_hub_param: bool = True) -> Optional[HubContext]:
         req_id = self._requested_hub_id(query, allow_hub_param=allow_hub_param)
@@ -426,9 +541,14 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             return {}
 
     def _route_post(self):
+        if not self._check_same_origin_post():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+        if path == "/auth/logout":
+            self._handle_auth_logout(self._mgr())
+            return
         if path.startswith("/api/web/"):
             self._route_web_post(path, query)
             return
@@ -473,8 +593,6 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             if ctx is not None:
                 self._handle_ensemble_preview(ctx)
         elif path == "/api/ensemble/create":
-            if not self._require_local_mutation("Synthetic ensemble creation"):
-                return
             ctx = self._require_ctx(query)
             if ctx is not None:
                 self._handle_ensemble_create(ctx)
@@ -485,8 +603,6 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             if ctx is not None:
                 self._handle_ensemble_save(ctx)
         elif path in ("/api/ensemble/delete", "/api/ensemble/remove"):
-            if not self._require_local_mutation("Deleting synthetic ensembles"):
-                return
             ctx = self._require_ctx(query)
             if ctx is not None:
                 self._handle_ensemble_delete(ctx)
@@ -509,7 +625,14 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/auth/login":
             self._handle_auth_login(mgr, query)
         elif path == "/auth/logout":
-            self._handle_auth_logout(mgr)
+            if mgr.mode == "web":
+                self._send_json(
+                    {"error": "Method Not Allowed", "detail": "Sign out must use HTTP POST."},
+                    status=405,
+                    extra_headers={"Allow": "POST"},
+                )
+            else:
+                self._handle_auth_logout(mgr)
         # Static frontend
         elif path == "/favicon.ico":
             self._serve_file(NEXT_DIR / "favicon.ico", "image/x-icon")
@@ -587,16 +710,34 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_hub_not_found(req_id)
                 return
             remote_mgr = ctx.remote_mgr if ctx is not None else mgr.shared_remote_mgr
+            raw_hubs = remote_mgr.list_hubs()
+            batch = remote_mgr.batch_status()
+            if mgr.mode == "web":
+                sanitized_hubs = []
+                for h in raw_hubs:
+                    item = {k: v for k, v in h.items() if k not in ("local_path", "cache_path", "warnings", "pending", "job")}
+                    if isinstance(h.get("job"), dict):
+                        j = {k: v for k, v in h["job"].items() if k not in ("error", "traceback")}
+                        if h["job"].get("error"):
+                            j["error"] = "Sync temporarily unavailable"
+                        item["job"] = j
+                    sanitized_hubs.append(item)
+                raw_hubs = sanitized_hubs
+                if isinstance(batch, dict):
+                    batch = {k: v for k, v in batch.items() if k != "errors"}
             self._send_json({
-                "hubs": remote_mgr.list_hubs(),
+                "hubs": raw_hubs,
                 "busy": remote_mgr.is_busy(),
                 "current_season": current_season(),
-                "settings": remote_mgr.store.get_settings(),
-                "auto_updating": bool(getattr(mgr, "local_auto_updater", None) and mgr.local_auto_updater.is_running),
-                "batch": remote_mgr.batch_status(),
+                "settings": {} if mgr.mode == "web" else remote_mgr.store.get_settings(),
+                "auto_updating": False if mgr.mode == "web" else bool(getattr(mgr, "local_auto_updater", None) and mgr.local_auto_updater.is_running),
+                "batch": batch,
             })
         elif path == "/api/remote/job":
             mgr = self._mgr()
+            if mgr.mode == "web":
+                self._send_json({"error": "Remote sync job details are disabled in web mode"}, status=403)
+                return
             req_id = self._requested_hub_id(query, allow_hub_param=False)
             ctx = mgr.get_context(req_id)
             if req_id and ctx is None:
@@ -610,6 +751,9 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             })
         elif path == "/api/remote/warnings":
             mgr = self._mgr()
+            if mgr.mode == "web":
+                self._send_json({"error": "Remote sync warnings are disabled in web mode"}, status=403)
+                return
             req_id = self._requested_hub_id(query, allow_hub_param=False)
             ctx = mgr.get_context(req_id)
             if req_id and ctx is None:
@@ -636,12 +780,21 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     # ---- static serving helper for /next/ ----
     def _serve_dir(self, path: str, prefix: str, root: Path):
+        qs = urllib.parse.urlparse(self.path).query
+        q_suffix = f"?{qs}" if qs else ""
         if path == prefix:
             self.send_response(301)
-            self.send_header("Location", prefix + "/")
+            self.send_header("Location", prefix + "/" + q_suffix)
             self.end_headers()
             return
         rel = urllib.parse.unquote(path[len(prefix) + 1:])
+        norm_rel = rel.lstrip("/")
+        if self._mgr().mode == "web" and (
+            norm_rel == "tests" or norm_rel.startswith("tests/")
+            or norm_rel == "dev" or norm_rel.startswith("dev/")
+        ):
+            self.send_error(404, "File not found")
+            return
         root_resolved = root.resolve()
         target = (root_resolved / rel).resolve() if rel else root_resolved
         if target != root_resolved and root_resolved not in target.parents:
@@ -650,7 +803,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         if target.is_dir():
             if not path.endswith("/"):
                 self.send_response(301)
-                self.send_header("Location", path + "/")
+                self.send_header("Location", path + "/" + q_suffix)
                 self.end_headers()
                 return
             target = (target / "index.html").resolve()
@@ -1024,6 +1177,29 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             "hubs_synced": len(synced),
         })
 
+    def _web_hub_labels(self, mgr: HubManager, workspaces: Dict[str, Any]) -> Dict[str, str]:
+        labels: Dict[str, str] = {}
+        try:
+            for spec in mgr.remote_store.hub_specs():
+                labels[f"remote_{spec.id}"] = spec.label or spec.short_label or spec.id
+        except Exception:
+            pass
+        for w in (workspaces or {}).get("all") or []:
+            if w.get("id"):
+                labels[str(w["id"])] = str(w.get("label") or w["id"])
+        return labels
+
+    def _web_inventory_payload(self, mgr: HubManager, identity: RequestIdentity) -> Dict[str, Any]:
+        assert mgr.web_store is not None
+        workspaces = mgr.web_store.list_for_identity(identity)
+        hub_labels = self._web_hub_labels(mgr, workspaces)
+        uploaded_models = (
+            mgr.user_models.list_for_identity(identity, hub_labels=hub_labels)
+            if mgr.user_models is not None
+            else []
+        )
+        return {"workspaces": workspaces, "uploaded_models": uploaded_models, "hub_labels": hub_labels}
+
     def _handle_web_status(self, mgr: HubManager):
         if mgr.mode != "web" or mgr.web_config is None or mgr.web_store is None or mgr.web_scheduler is None:
             self._send_json({"error": "Web status is only available in web mode"}, status=404)
@@ -1031,8 +1207,10 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         self._is_private_response = True
         identity = self._request_identity()
         cfg = mgr.web_config
-        workspaces = mgr.web_store.list_for_identity(identity)
-        if workspaces.get("ephemeral") and identity.sid:
+        inv = self._web_inventory_payload(mgr, identity)
+        workspaces = inv["workspaces"]
+        uploaded_models = inv["uploaded_models"]
+        if (workspaces.get("ephemeral") or any(m.get("tier") == "ephem" for m in uploaded_models)) and identity.sid:
             self._refresh_ephem_cookie(identity, mgr)
         self._send_json({
             "mode": "web",
@@ -1043,17 +1221,19 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "max_files": cfg.max_files,
                 "ephem_ttl_seconds": cfg.ephem_ttl_seconds,
                 "ephem_max_hubs_per_session": cfg.ephem_max_hubs_per_session,
+                "ephem_max_models_per_session": cfg.ephem_max_models_per_session,
                 "user_quota_bytes": cfg.user_quota_bytes,
                 "user_max_hubs": cfg.user_max_hubs,
+                "user_max_models": cfg.user_max_models,
                 "user_cold_after_seconds": cfg.user_cold_after_seconds,
             },
             "workspaces": workspaces,
+            "uploaded_models": uploaded_models,
             "scheduler": mgr.web_scheduler.get_telemetry(),
             "briefings": mgr.briefing_feeds.get_status(),
         })
 
     def _route_web_post(self, path: str, query: dict):
-        _ = query
         mgr = self._mgr()
         if mgr.mode != "web" or mgr.web_config is None or mgr.web_store is None or mgr.web_rate_limiter is None:
             self._send_json({"error": "Web workspace actions are only available in web mode"}, status=403)
@@ -1062,19 +1242,35 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/web/upload":
             self._handle_web_upload(mgr)
             return
-        if path == "/api/web/workspaces/delete":
-            if not self.headers.get("Content-Type", "").startswith("application/json"):
-                self._send_json({"error": "This endpoint requires 'Content-Type: application/json'"}, status=415)
+        if path == "/api/web/upload-model":
+            self._handle_web_upload_model(mgr, query)
+            return
+        if path in ("/api/web/models/metadata", "/api/web/models/delete", "/api/web/workspaces/delete"):
+            body = self._require_json_post()
+            if body is None:
                 return
-            self._handle_web_delete(mgr)
+            if path == "/api/web/models/metadata":
+                self._handle_web_model_metadata(mgr, body)
+            elif path == "/api/web/models/delete":
+                self._handle_web_model_delete(mgr, body)
+            else:
+                self._handle_web_delete(mgr, body)
             return
         self._send_json({"error": f"POST endpoint '{path}' not found"}, status=404)
 
-    def _handle_web_upload(self, mgr: HubManager):
+    def _receive_vzb1_upload(
+        self,
+        mgr: HubManager,
+        *,
+        persistent_err: str,
+        process_fn: Callable[[Path, RequestIdentity, str, str, bool, int, Any], Dict[str, Any]],
+        precheck_fn: Optional[Callable[[], Any]] = None,
+        staging_prefix: str = "viz-up-",
+    ) -> None:
+        """Shared streaming VZB1 upload pipeline handling auth/limits, cookies, staging, and HTTP error mapping."""
         cfg = mgr.web_config
-        store = mgr.web_store
         limiter = mgr.web_rate_limiter
-        assert cfg is not None and store is not None and limiter is not None
+        assert cfg is not None and limiter is not None
 
         if self.headers.get("X-Viz-Upload") != "1":
             self._send_json({"error": "Missing required X-Viz-Upload header"}, status=400)
@@ -1089,7 +1285,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             tier = "ephem"
         identity = self._request_identity()
         if tier == "persistent" and identity.user is None:
-            self._send_json({"error": "Sign in via SSO before saving persistent hubs"}, status=401)
+            self._send_json({"error": persistent_err}, status=401)
             return
 
         raw_len = (self.headers.get("Content-Length") or "").strip()
@@ -1108,6 +1304,12 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 status=413,
             )
             return
+
+        pre_data = None
+        if precheck_fn is not None:
+            ok, pre_data = precheck_fn()
+            if not ok:
+                return
 
         client_ip = self._client_ip()
         try:
@@ -1128,8 +1330,6 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         staging_base = (mgr.data_dir / ".staging") if tier == "persistent" else (cfg.scratch_dir / ".staging")
         staging_dir: Optional[Path] = None
         is_gzip = "gzip" in (self.headers.get("Content-Encoding") or "").lower()
-        raw_name = (self.headers.get("X-Viz-Hub-Name") or "").strip()
-        hub_name = urllib.parse.unquote(raw_name)[:80] if raw_name else ""
 
         try:
             try:
@@ -1137,20 +1337,8 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             except Exception:
                 pass
             staging_base.mkdir(parents=True, exist_ok=True, mode=0o700)
-            staging_dir = Path(tempfile.mkdtemp(prefix="viz-up-", dir=str(staging_base)))
-            stats = extract_vzb1_stream(
-                self.rfile, content_length, staging_dir, cfg, is_gzip=is_gzip, sock=self.request
-            )
-            info = validate_extracted_hub(staging_dir)
-            summary = store.save_uploaded_hub(
-                staging_dir,
-                hub_name,
-                info,
-                stats,
-                identity,
-                tier=tier,
-                client_ip_hash=hash_identity(f"ip:{client_ip}"),
-            )
+            staging_dir = Path(tempfile.mkdtemp(prefix=staging_prefix, dir=str(staging_base)))
+            response_payload = process_fn(staging_dir, identity, tier, client_ip, is_gzip, content_length, pre_data)
             if minted_sid is not None:
                 self._add_set_cookie(
                     make_session_cookie_header(
@@ -1160,7 +1348,6 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                     )
                 )
             elif tier == "ephem" and identity.sid is not None:
-                # Refresh browser cookie expiration alongside sliding server TTL
                 self._add_set_cookie(
                     make_session_cookie_header(
                         identity.sid,
@@ -1168,14 +1355,10 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                         max_age=cfg.ephem_ttl_seconds,
                     )
                 )
-            self._send_json(
-                {
-                    "ok": True,
-                    "hub": summary,
-                    "workspaces": store.list_for_identity(identity),
-                },
-                status=201,
-            )
+            self._send_json(response_payload, status=201)
+        except UploadConflictError as exc:
+            self.close_connection = True
+            self._send_json({"error": str(exc)}, status=409)
         except StorageBudgetExceededError as exc:
             self.close_connection = True
             self._send_json({"error": str(exc)}, status=507)
@@ -1192,7 +1375,10 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.close_connection = True
             self._send_json({"error": str(exc)}, status=400)
         except UploadIncompatibleError as exc:
-            self._send_json({"error": str(exc)}, status=422)
+            payload: Dict[str, Any] = {"error": str(exc)}
+            if exc.suggested_hub:
+                payload["suggested_hub"] = exc.suggested_hub
+            self._send_json(payload, status=422)
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
                 self.close_connection = True
@@ -1201,9 +1387,208 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 logger.exception("OS error during web upload: %s", exc)
                 self._send_json({"error": "Upload failed due to a server storage error."}, status=500)
         finally:
+            try:
+                self.request.settimeout(5.0)
+            except Exception:
+                pass
             limiter.release()
             if staging_dir is not None and staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _handle_web_upload(self, mgr: HubManager):
+        cfg = mgr.web_config
+        store = mgr.web_store
+        assert cfg is not None and store is not None
+        raw_name = (self.headers.get("X-Viz-Hub-Name") or "").strip()
+        hub_name = urllib.parse.unquote(raw_name)[:80] if raw_name else ""
+
+        def _process(staging_dir, identity, tier, client_ip, is_gzip, content_length, _unused):
+            stats = extract_vzb1_stream(
+                self.rfile, content_length, staging_dir, cfg, is_gzip=is_gzip, sock=self.request
+            )
+            info = validate_extracted_hub(staging_dir)
+            compacted_bytes = compact_uploaded_csvs(staging_dir)
+            compacted_stats = BundleStats(
+                compressed_bytes=stats.compressed_bytes,
+                uncompressed_bytes=stats.uncompressed_bytes,
+                extracted_bytes=compacted_bytes,
+                file_count=stats.file_count,
+            )
+            summary = store.save_uploaded_hub(
+                staging_dir,
+                hub_name,
+                info,
+                compacted_stats,
+                identity,
+                tier=tier,
+                client_ip_hash=hash_identity(f"ip:{client_ip}"),
+            )
+            inv = self._web_inventory_payload(mgr, identity)
+            return {
+                "ok": True,
+                "hub": summary,
+                "workspaces": inv["workspaces"],
+                "uploaded_models": inv["uploaded_models"],
+            }
+
+        self._receive_vzb1_upload(
+            mgr,
+            persistent_err="Sign in via SSO before saving persistent hubs",
+            process_fn=_process,
+            staging_prefix="viz-up-",
+        )
+
+    def _handle_web_upload_model(self, mgr: HubManager, query: dict):
+        cfg = mgr.web_config
+        um_store = mgr.user_models
+        assert cfg is not None and um_store is not None
+
+        def _precheck():
+            req_hub_id = self._requested_hub_id(query)
+            ctx = self._resolve_ctx({"workspace": [req_hub_id]} if req_hub_id else {})
+            if ctx is None or not ctx.hub_id:
+                self._send_hub_not_found(req_hub_id)
+                return False, None
+            raw_model_name = urllib.parse.unquote((self.headers.get("X-Viz-Model-Name") or "").strip())
+            try:
+                model_id = validate_model_id(raw_model_name)
+            except UploadValidationError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return False, None
+            return True, (ctx, model_id)
+
+        def _process(staging_dir, identity, tier, client_ip, is_gzip, content_length, pre_data):
+            ctx, model_id = pre_data
+            staging_base = staging_dir.parent
+            out_dir: Optional[Path] = None
+            try:
+                out_dir = Path(tempfile.mkdtemp(prefix="viz-um-out-", dir=str(staging_base)))
+                extract_model_vzb1_stream(
+                    self.rfile, content_length, staging_dir, cfg, is_gzip=is_gzip, sock=self.request
+                )
+                existing_models = set(ctx.loader.scan_models().keys())
+                if model_id.lower() in {m.lower() for m in existing_models}:
+                    raise UploadConflictError(
+                        f"A model named '{model_id}' already exists in {ctx.display_label}. Rename your model to upload it."
+                    )
+                model_info = ingest_uploaded_model(staging_dir, out_dir, model_id=model_id, ctx=ctx, mgr=mgr)
+                summary = um_store.save_model(
+                    out_dir,
+                    hub_id=ctx.hub_id,
+                    model_info=model_info,
+                    identity=identity,
+                    tier=tier,
+                    client_ip_hash=hash_identity(f"ip:{client_ip}"),
+                    existing_model_ids=existing_models,
+                )
+                inv = self._web_inventory_payload(mgr, identity)
+                return {
+                    "ok": True,
+                    "hub_id": ctx.hub_id,
+                    "hub_label": ctx.display_label,
+                    "model": {**summary, "hub_label": ctx.display_label},
+                    "warnings": model_info.get("warnings") or [],
+                    "uploaded_models": inv["uploaded_models"],
+                }
+            finally:
+                if out_dir is not None and out_dir.exists():
+                    shutil.rmtree(out_dir, ignore_errors=True)
+
+        self._receive_vzb1_upload(
+            mgr,
+            persistent_err="Sign in via SSO before saving persistent models",
+            process_fn=_process,
+            precheck_fn=_precheck,
+            staging_prefix="viz-um-",
+        )
+
+    def _handle_web_model_metadata(self, mgr: HubManager, body: dict):
+        if mgr.user_models is None or mgr.web_store is None:
+            self._send_json({"error": "Single-model uploads are only available in web mode"}, status=403)
+            return
+        hub_id = str(body.get("hub_id") or body.get("hub") or body.get("workspace") or "").strip()
+        model_id = str(body.get("model_id") or body.get("model") or "").strip()
+        content = body.get("content")
+        if not hub_id or not model_id:
+            self._send_json({"error": "Both 'hub_id' and 'model_id' are required"}, status=400)
+            return
+
+        try:
+            validate_metadata_yaml_text(content)
+            clean_mid = validate_model_id(model_id)
+        except UploadTooLargeError as exc:
+            self._send_json({"error": str(exc)}, status=413)
+            return
+        except UploadValidationError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        except UploadIncompatibleError as exc:
+            self._send_json({"error": str(exc)}, status=422)
+            return
+
+        identity = self._request_identity()
+        summary = mgr.user_models.attach_metadata(hub_id, clean_mid, content, identity)
+        if summary is not None:
+            ctx = self._resolve_ctx({"workspace": [hub_id]})
+            details = ctx.loader.get_model_details(clean_mid) if ctx is not None else None
+            inv = self._web_inventory_payload(mgr, identity)
+            if hub_id.startswith("ephem_") or summary.get("tier") == "ephem":
+                self._refresh_ephem_cookie(identity, mgr)
+            self._send_json({
+                "ok": True,
+                "hub_id": hub_id,
+                "model_id": clean_mid,
+                "model": {**summary, "hub_label": inv["hub_labels"].get(hub_id, hub_id)},
+                "details": details,
+                "uploaded_models": inv["uploaded_models"],
+            })
+            return
+
+        # Also support attaching/replacing .yml for models inside a caller-owned private uploaded hub
+        if is_private_hub_id(hub_id):
+            ctx = self._resolve_ctx({"workspace": [hub_id]})
+            if ctx is not None:
+                res = mgr.web_store.write_hub_metadata(hub_id, identity, clean_mid, content, ctx.loader)
+                if res is not None:
+                    ctx.next_data.invalidate()
+                    details = ctx.loader.get_model_details(clean_mid)
+                    if details is not None:
+                        details["can_edit_metadata"] = True
+                    self._send_json({
+                        "ok": True,
+                        "hub_id": hub_id,
+                        "model_id": clean_mid,
+                        "details": details,
+                    })
+                    return
+
+        self._send_json({"error": f"Uploaded model '{clean_mid}' not found on hub '{hub_id}'"}, status=404)
+
+    def _handle_web_model_delete(self, mgr: HubManager, body: dict):
+        if mgr.user_models is None or mgr.web_store is None:
+            self._send_json({"error": "Single-model uploads are only available in web mode"}, status=403)
+            return
+        hub_id = str(body.get("hub_id") or body.get("hub") or body.get("workspace") or "").strip()
+        model_id = str(body.get("model_id") or body.get("model") or "").strip()
+        if not hub_id or not model_id:
+            self._send_json({"error": "Both 'hub_id' and 'model_id' are required"}, status=400)
+            return
+        identity = self._request_identity()
+        try:
+            deleted = mgr.user_models.delete_model(hub_id, model_id, identity)
+        except UploadValidationError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        if not deleted:
+            self._send_json({"error": f"Uploaded model '{model_id}' not found"}, status=404)
+            return
+        inv = self._web_inventory_payload(mgr, identity)
+        self._send_json({
+            "ok": True,
+            "hub_id": hub_id,
+            "removed": model_id,
+            "uploaded_models": inv["uploaded_models"],
+        })
 
     def _send_redirect(self, location: str) -> None:
         self.send_response(302)
@@ -1246,8 +1631,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         self._add_set_cookie(make_user_cookie_header("", secure=is_https_request(self.headers, cfg), max_age=0))
         self._send_redirect(cfg.sso_logout_url or "/next/")
 
-    def _handle_web_delete(self, mgr: HubManager):
-        body = self._read_json_body()
+    def _handle_web_delete(self, mgr: HubManager, body: dict):
         hub_id = str(body.get("id") or body.get("hub") or "").strip()
         if not hub_id or not is_private_hub_id(hub_id):
             self._send_json({"error": "Valid uploaded hub id is required"}, status=400)
@@ -1257,10 +1641,12 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         if not deleted:
             self._send_json({"error": f"Uploaded hub '{hub_id}' not found"}, status=404)
             return
+        inv = self._web_inventory_payload(mgr, identity)
         self._send_json({
             "ok": True,
             "removed": hub_id,
-            "workspaces": mgr.web_store.list_for_identity(identity),
+            "workspaces": inv["workspaces"],
+            "uploaded_models": inv["uploaded_models"],
         })
 
     def _serve_file(self, file_path: Path, content_type: str):
@@ -1278,6 +1664,14 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         immutable = file_path.suffix.lower() in (".woff2", ".ico", ".png", ".svg") or (
             file_path.suffix == ".json" and "geo" in file_path.parts
         )
+        cache_control = "public, max-age=3600" if immutable else "no-cache"
+        if not self._is_private_response and self._etag_matches(self.headers.get("If-None-Match"), etag):
+            self._cache_control_override = cache_control
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            return
         with open(file_path, "rb") as f:
             content = f.read()
         self._send_bytes(
@@ -1286,7 +1680,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             status=200,
             etag=etag,
             allow_gzip=allow_gzip,
-            cache_control="public, max-age=3600" if immutable else "no-cache",
+            cache_control=cache_control,
         )
 
     def _handle_status(self, query: dict):
@@ -1373,6 +1767,13 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         if details is None:
             self._send_json({"error": f"Model '{model_id}' not found"}, status=404)
             return
+
+        if (
+            self._mgr().mode == "web"
+            and is_private_hub_id(ctx.hub_id)
+            and details.get("source") in ("repo", "local")
+        ):
+            details["can_edit_metadata"] = True
 
         self._send_json(details)
 
@@ -1796,6 +2197,8 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def _handle_ensemble_list(self, ctx: HubContext):
         """List all registered session and persisted synthetic ensembles."""
+        if self._mgr().mode == "web":
+            self._is_private_response = True
         ensembles = ctx.loader.ensemble_mgr.list_ensembles()
         self._send_json({"status": "ok", "ensembles": ensembles})
 
@@ -1804,6 +2207,15 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         body = self._read_json_body()
         try:
             cfg = SyntheticEnsembleConfig.from_dict(body)
+            if self._mgr().mode == "web":
+                self._is_private_response = True
+                n_models = len(set(cfg.state_models + cfg.national_models)) if cfg.spatial_split else len(cfg.models)
+                if n_models > 30:
+                    self._send_json(
+                        {"valid": False, "error": "Web synthetic ensembles support at most 30 constituent models."},
+                        status=400,
+                    )
+                    return
             preview = ctx.loader.ensemble_mgr.preview_ensemble(cfg)
             self._send_json(preview)
         except ValueError as exc:
@@ -1845,6 +2257,29 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             state_models = []
             national_models = []
 
+        mgr = self._mgr()
+        is_web = mgr.mode == "web"
+        known = ctx.loader.scan_models()
+        synth_constituents = [m for m in models if (known.get(m) or {}).get("source") == "synthetic"]
+        if synth_constituents:
+            self._send_json(
+                {"error": "Synthetic ensembles cannot be used as ensemble constituents."},
+                status=400,
+            )
+            return
+        if is_web:
+            self._is_private_response = True
+            if not _check_ensemble_create_rate(self._client_ip()):
+                self._send_json({"error": "Too many ensembles created recently; please wait a minute and try again."}, status=429)
+                return
+            if len(models) > 30:
+                self._send_json({"error": "Web synthetic ensembles support at most 30 constituent models."}, status=400)
+                return
+            unknown = [m for m in models if m not in known]
+            if unknown:
+                self._send_json({"error": f"Unknown constituent model(s): {', '.join(unknown[:3])}"}, status=400)
+                return
+
         cfg = SyntheticEnsembleConfig(
             id=str(body.get("id", "")).strip(),
             name=name,
@@ -1857,12 +2292,32 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             description=str(body.get("description", "")).strip(),
         )
 
-        try:
-            registered = ctx.loader.register_synthetic_ensemble(cfg)
-            ctx.eval_engine.clear_cache()
+        minted_sid: Optional[str] = None
+        reg_owner = self._ensemble_owner_for_request()
+        if is_web and mgr.web_config is not None:
+            ident = self._request_identity()
+            if ident.user is None and not ident.sid:
+                minted_sid = generate_session_id()
+                reg_owner = f"sid:{hash_identity(f'sid:{minted_sid}')}"
+            elif ident.sid:
+                self._refresh_ephem_cookie(ident, mgr)
 
-            if body.get("save_to_disk"):
-                ctx.loader.save_synthetic_ensemble(registered.id)
+        try:
+            with request_overlay_scope(current_overlay().with_owner(reg_owner)):
+                registered = ctx.loader.register_synthetic_ensemble(cfg)
+            if not is_web:
+                ctx.eval_engine.clear_cache()
+                if body.get("save_to_disk"):
+                    ctx.loader.save_synthetic_ensemble(registered.id)
+
+            if minted_sid is not None and mgr.web_config is not None:
+                self._add_set_cookie(
+                    make_session_cookie_header(
+                        minted_sid,
+                        secure=is_https_request(self.headers, mgr.web_config),
+                        max_age=mgr.web_config.ephem_ttl_seconds,
+                    )
+                )
 
             self._send_json({
                 "status": "ok",
@@ -1892,6 +2347,9 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def _handle_ensemble_delete(self, ctx: HubContext):
         """Remove a synthetic ensemble from active registry and disk."""
+        is_web = self._mgr().mode == "web"
+        if is_web:
+            self._is_private_response = True
         body = self._read_json_body()
         ensemble_id = str(body.get("ensemble_id", "")).strip()
         if not ensemble_id:
@@ -1900,7 +2358,8 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         try:
             removed = ctx.loader.remove_synthetic_ensemble(ensemble_id)
-            ctx.eval_engine.clear_cache()
+            if not is_web:
+                ctx.eval_engine.clear_cache()
             if removed:
                 self._send_json({"status": "ok", "ensemble_id": ensemble_id})
             else:
@@ -1949,6 +2408,8 @@ class BoundedThreadingTCPServer(socketserver.ThreadingTCPServer):
         self._api_active = 0
         self._api_waiting = 0
         self._api_cond = threading.Condition()
+        # Bound queued waiting connections alongside worker threads so abusive slow-loris bursts shed cleanly
+        self._queue_sem = threading.Semaphore(api_cap + 24)
         # Keep 12 threads beyond api_cap + wait queue so /healthz and /readyz never starve
         self._executor = ThreadPoolExecutor(max_workers=api_cap + 12, thread_name_prefix="viz-http")
         super().__init__(server_address, RequestHandlerClass)
@@ -1999,10 +2460,20 @@ class BoundedThreadingTCPServer(socketserver.ThreadingTCPServer):
             self._api_cond.notify()
 
     def process_request(self, request, client_address):
+        if not self._queue_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
         try:
             self._executor.submit(self.process_request_thread, request, client_address)
         except RuntimeError:
+            self._queue_sem.release()
             self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._queue_sem.release()
 
     def server_close(self):
         try:

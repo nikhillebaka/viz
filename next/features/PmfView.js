@@ -683,7 +683,7 @@ export function mountPmfView(host, ctx) {
           ),
         );
       }
-      readout.replaceChildren(
+      readout.replaceChildren(...[
         h("div", { class: "c-readout-head" },
           h("span", { style: { fontWeight: "600", color: "var(--ink-primary)" } }, hit.title),
           h("span", { class: "quiet" }, hit.sub),
@@ -693,7 +693,7 @@ export function mountPmfView(host, ctx) {
           h("span", null, `RPS ${hit.rps.toFixed(3)}`),
           h("span", null, `Log loss ${(Number.isFinite(hit.logLoss) ? hit.logLoss : -hit.logScore).toFixed(2)}`),
         ) : null,
-      );
+      ].filter(Boolean));
       readout.hidden = false;
       const rx = Math.min(Math.max(8, sx + 14), Math.max(8, rect.width - 245));
       const ry = Math.min(Math.max(8, sy - 16), Math.max(8, rect.height - 160));

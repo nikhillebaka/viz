@@ -30,8 +30,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: viz
-          # Track semantic version releases (e.g., 1.0.0) for cluster image updaters, or pin an immutable digest (@sha256:...).
-          image: ghcr.io/nikhillebaka/viz:1.0.0
+          # Track semantic version releases (e.g., 1.1.0) for cluster image updaters, or pin an immutable digest (@sha256:...).
+          image: ghcr.io/nikhillebaka/viz:1.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -53,9 +53,11 @@ spec:
             - name: VIZ_EPHEM_MAX_TOTAL_MB
               value: "2048"
             - name: VIZ_UPLOAD_MAX_COMPRESSED_MB
-              value: "100"
+              value: "250"
             - name: VIZ_UPLOAD_MAX_UNCOMPRESSED_MB
-              value: "400"
+              value: "2048"
+            - name: VIZ_UPLOAD_MAX_FILES
+              value: "10000"
             - name: VIZ_USER_QUOTA_MB
               value: "250"
             - name: VIZ_USERS_MAX_TOTAL_MB
@@ -69,6 +71,9 @@ spec:
             - name: VIZ_USER_COLD_AFTER_HOURS
               value: "24"
             - name: VIZ_TRUSTED_PROXY_HOPS
+              value: "1"
+            # Ingress terminates TLS in production; "auto" (default for plain HTTP dev) checks X-Forwarded-Proto.
+            - name: VIZ_COOKIE_SECURE
               value: "1"
             # Optional sign-in (see ingress.yaml + oauth2-proxy.example.yaml): set to "1" and uncomment
             # VIZ_PROXY_SECRET, VIZ_SSO_LOGIN_URL and VIZ_SSO_LOGOUT_URL below.
@@ -127,8 +132,8 @@ spec:
             claimName: viz-data
         - name: ephem-scratch
           emptyDir:
-            # Kept above VIZ_EPHEM_MAX_TOTAL_MB (2048 MiB) to accommodate in-flight uploads and hub caches.
-            sizeLimit: 4Gi
+            # Kept well above VIZ_EPHEM_MAX_TOTAL_MB (2048 MiB) so concurrent raw CSV uploads extracting before compaction do not evict the pod.
+            sizeLimit: 8Gi
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi

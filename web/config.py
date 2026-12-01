@@ -104,6 +104,8 @@ class WebConfig:
     allow_dev_user: bool
     user_quota_bytes: int
     user_max_hubs: int
+    ephem_max_models_per_session: int
+    user_max_models: int
     users_max_total_bytes: int
     user_cold_after_seconds: int
     max_private_loaded: int
@@ -148,9 +150,9 @@ class WebConfig:
             ephem_max_total_bytes=_env_int("VIZ_EPHEM_MAX_TOTAL_MB", 2048, minimum=16) * 1024 * 1024,
             ephem_max_hubs_per_session=_env_int("VIZ_EPHEM_MAX_HUBS", 2, minimum=1),
             ephem_max_bytes_per_ip=_env_int("VIZ_EPHEM_MAX_BYTES_PER_IP_MB", 512, minimum=16) * 1024 * 1024,
-            max_compressed_bytes=_env_int("VIZ_UPLOAD_MAX_COMPRESSED_MB", 100, minimum=1) * 1024 * 1024,
-            max_uncompressed_bytes=_env_int("VIZ_UPLOAD_MAX_UNCOMPRESSED_MB", 400, minimum=1) * 1024 * 1024,
-            max_files=_env_int("VIZ_UPLOAD_MAX_FILES", 2500, minimum=10),
+            max_compressed_bytes=_env_int("VIZ_UPLOAD_MAX_COMPRESSED_MB", 250, minimum=1) * 1024 * 1024,
+            max_uncompressed_bytes=_env_int("VIZ_UPLOAD_MAX_UNCOMPRESSED_MB", 2048, minimum=1) * 1024 * 1024,
+            max_files=_env_int("VIZ_UPLOAD_MAX_FILES", 10000, minimum=10),
             upload_rate_per_min=_env_int("VIZ_UPLOAD_RATE_PER_MIN", 6, minimum=1),
             max_concurrent_uploads=_env_int("VIZ_UPLOAD_MAX_CONCURRENT", 3, minimum=1),
             upload_min_bytes_per_sec=_env_int("VIZ_UPLOAD_MIN_KBPS", 128, minimum=1) * 1024,
@@ -178,6 +180,8 @@ class WebConfig:
             allow_dev_user=_env_bool("VIZ_ALLOW_DEV_USER", False),
             user_quota_bytes=_env_int("VIZ_USER_QUOTA_MB", 250, minimum=10) * 1024 * 1024,
             user_max_hubs=_env_int("VIZ_USER_MAX_HUBS", 5, minimum=1),
+            ephem_max_models_per_session=_env_int("VIZ_EPHEM_MAX_MODELS", 10, minimum=1),
+            user_max_models=_env_int("VIZ_USER_MAX_MODELS", 25, minimum=1),
             users_max_total_bytes=_env_int("VIZ_USERS_MAX_TOTAL_MB", 15360, minimum=64) * 1024 * 1024,
             user_cold_after_seconds=_env_int("VIZ_USER_COLD_AFTER_HOURS", 24, minimum=1) * 3600,
             max_private_loaded=_env_int("VIZ_MAX_PRIVATE_HUBS_LOADED", 4, minimum=1),

@@ -2,7 +2,9 @@
  * copy link and the Guide (which ends with the shortcuts). Each panel is its own module, loaded on first use.
  * Also the small helpers those panels share (JSON requests, sizes, relative times). */
 import { h, on } from "../lib/dom.js";
-import { apiUrl, hubFetch } from "../lib/api.js";
+import { ABOUT } from "../lib/about.js";
+import { apiUrl, hubFetch, isPrivateHubId } from "../lib/api.js";
+import { fmtBytes } from "../lib/webApi.js";
 import { glass } from "../ui/glass.js";
 import { activeLayer, openMenu, tooltip } from "../ui/floating.js";
 import { pill, icon, toast } from "../ui/controls.js";
@@ -37,12 +39,7 @@ export async function postJSON(url, body = {}, { okStatuses = [] } = {}) {
   return j;
 }
 
-/** "94.6 MB" */
-export function fmtBytes(n) {
-  if (!Number.isFinite(n) || n <= 0) return "0 B";
-  const u = ["B", "KB", "MB", "GB"], i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1000)));
-  return `${(n / 1000 ** i).toFixed(i ? 1 : 0)} ${u[i]}`;
-}
+export { fmtBytes };
 
 /** "just now", "5 min ago", "3 h ago", "2 d ago" from an ISO timestamp */
 export function fmtAgo(iso) {
@@ -137,6 +134,8 @@ export function mountMore(zone, ctx) {
         "-",
         { label: "Guide", shortcut: "G", onSelect: () => guide(null, btn) },
         { label: "Shortcuts", shortcut: "?", onSelect: () => guide("shortcuts", btn) },
+        "-",
+        { label: "About & feedback", sub: `Created by ${ABOUT.author}`, onSelect: () => guide("about", btn) },
       ]
       : [
         { label: "Briefing", shortcut: "B", onSelect: () => ctx.openBriefing?.() },
@@ -144,10 +143,12 @@ export function mountMore(zone, ctx) {
         warnings.count ? { label: "Warnings", shortcut: warnings.count.toLocaleString(), onSelect: () => open("warnings") } : null,
         "-",
         isWeb ? null : { label: "Refresh data", onSelect: () => refresh(ctx) },
-        { label: "Copy link", onSelect: copyLink },
+        { label: "Copy link", onSelect: () => copyLink(ctx) },
         "-",
         { label: "Guide", shortcut: "G", onSelect: () => guide(null, btn) },
         { label: "Shortcuts", shortcut: "?", onSelect: () => guide("shortcuts", btn) },
+        "-",
+        { label: "About & feedback", sub: `Created by ${ABOUT.author}`, onSelect: () => guide("about", btn) },
       ].filter(Boolean);
     openMenu(btn, { items, placement: "bottom-end", label: "More" });
     if (!hubless) refreshWarnings();
@@ -183,10 +184,30 @@ async function refresh(ctx) {
   }
 }
 
-async function copyLink() {
+export function copyLinkNotice(manifest, selectedIds = []) {
+  const isWeb = (manifest?.mode || "local") === "web";
+  if (isWeb && isPrivateHubId(manifest?.hub_id)) {
+    return "Link copied · private hub only works in your session";
+  }
+  if (isWeb && (selectedIds || []).length) {
+    const srcOf = (id) => (manifest?.describeSource ? manifest.describeSource(id) : manifest?.modelById?.get(id));
+    let hasUploaded = false;
+    let hasSynth = false;
+    for (const id of selectedIds) {
+      const s = srcOf(id);
+      if (s?.isUploaded || s?.source === "uploaded") hasUploaded = true;
+      else if (s?.isSynthetic || s?.source === "synthetic") hasSynth = true;
+    }
+    if (hasUploaded) return "Link copied · uploaded models stay in your session";
+    if (hasSynth) return "Link copied · combined ensembles stay in your session";
+  }
+  return "Link copied";
+}
+
+async function copyLink(ctx) {
   try {
     await navigator.clipboard.writeText(location.href);
-    toast("Link copied");
+    toast(copyLinkNotice(ctx?.manifest, ctx?.store?.get()?.sel?.selected || []));
   } catch {
     toast("Couldn't copy the link", { tone: "error" });
   }

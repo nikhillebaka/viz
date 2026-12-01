@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <style>
     .bg { fill: #0b0b0b; }
-    .outer { fill: #19323c; }
-    .inner { fill: #24564b; }
-    .ray { fill: #83e5bc; }
+    .outer { fill: #0f2544; }
+    .inner { fill: #154078; }
+    .ray { fill: #0a84ff; }
     @media (prefers-color-scheme: light) {
       .bg { fill: #f0f1f4; }
-      .outer { fill: #d0e8f4; }
-      .inner { fill: #ade3d0; }
-      .ray { fill: #05ac7d; }
+      .outer { fill: #d6e7fc; }
+      .inner { fill: #a6cdfc; }
+      .ray { fill: #007aff; }
     }
   </style>
   <rect class="bg" width="32" height="32" rx="7"/>

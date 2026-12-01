@@ -21,7 +21,7 @@ import {
 } from "../shared.js";
 
 const KEY = "viz.peaks";
-const NAME = 200, HIGH = 280, RIGHT = 248, ROW = 24, STRIP = 160, AXIS = 20, HEAD_AXIS = 16, PADX = 6, PADH = [4, 14];
+const NAME = 200, HIGH = 280, RIGHT = 248, ROW = 40, STRIP = 260, AXIS = 24, HEAD_AXIS = 20, PADX = 6, PADH = [4, 14];
 const SORTS = ["when", "high", "name"];
 const fin = (x) => typeof x === "number" && Number.isFinite(x);
 const T = (iso) => parseIso(iso);
@@ -291,8 +291,8 @@ export function mount(el, ctx) {
     for (const c of past) for (const p of c.pts) top = Math.max(top, p.v);
     const M = modelById();
     for (const id of shown) { const s = M.get(id)?.size; if (fin(s?.i50?.[1])) top = Math.max(top, s.i50[1]); }
-    const yMax = niceMax(top * 1.05, 3), step = niceStep(yMax, 3);
-    const y = linear([0, yMax], [STRIP, 8]);
+    const yMax = niceMax(top * 1.05, 4), step = niceStep(yMax, 4);
+    const y = linear([0, yMax], [STRIP, 12]);
     const hair = cssColor("var(--line-hairline)"), axis = cssColor("var(--line-axis)");
     const mono = `${Fo.axis}px ${Fo.mono}`;
     g.lineJoin = "round"; g.lineCap = "round";
@@ -306,11 +306,11 @@ export function mount(el, ctx) {
     // months under the strip: the When column's axis
     g.textAlign = "left"; g.textBaseline = "alphabetic";
     const ms = monthStarts(d0, d1).map((m) => ({ x: Math.round(X(m)) + 0.5, text: fmtMonth(m) }));
-    for (const l of ms) { g.strokeStyle = axis; g.beginPath(); g.moveTo(l.x, STRIP); g.lineTo(l.x, STRIP + 4); g.stroke(); }
+    for (const l of ms) { g.strokeStyle = axis; g.beginPath(); g.moveTo(l.x, STRIP); g.lineTo(l.x, STRIP + 5); g.stroke(); }
     g.fillStyle = ink("tertiary");
-    for (const l of fitLabels(ms.map((l) => ({ ...l, x: l.x + 3, pri: /\d/.test(l.text) ? 1 : 0 })), (s) => g.measureText(s).width, 6, W - 2)) g.fillText(l.text, l.x, STRIP + 14);
+    for (const l of fitLabels(ms.map((l) => ({ ...l, x: l.x + 3, pri: /\d/.test(l.text) ? 1 : 0 })), (s) => g.measureText(s).width, 6, W - 2)) g.fillText(l.text, l.x, STRIP + 16);
     // the round
-    g.strokeStyle = ink("faint"); g.beginPath(); g.moveTo(Math.round(X(ref)) + 0.5, 4); g.lineTo(Math.round(X(ref)) + 0.5, STRIP); g.stroke();
+    g.strokeStyle = ink("faint"); g.beginPath(); g.moveTo(Math.round(X(ref)) + 0.5, 6); g.lineTo(Math.round(X(ref)) + 0.5, STRIP); g.stroke();
     // past seasons: faint, labelled at their ends
     const labels = [];
     for (const c of past) {
@@ -319,7 +319,7 @@ export function mount(el, ctx) {
       labels.push({ text: c.label, x: X(e.t) - 2, y: y(e.v) - 6 });
     }
     labels.sort((a, b) => b.y - a.y);
-    for (let i = 1; i < labels.length; i++) labels[i].y = Math.min(labels[i].y, labels[i - 1].y - 11);
+    for (let i = 1; i < labels.length; i++) labels[i].y = Math.min(labels[i].y, labels[i - 1].y - 12);
     g.font = `${Fo.micro - 1}px ${Fo.mono}`; g.textAlign = "right"; g.fillStyle = ink("tertiary");
     for (const l of labels) g.fillText(l.text, l.x, l.y);
     // this season, to the data cutoff
@@ -329,7 +329,7 @@ export function mount(el, ctx) {
       const ox = X(T(o.date)), oy = y(o.value);
       g.strokeStyle = o.final ? ink("secondary") : ink("tertiary"); g.lineWidth = 1; g.setLineDash(o.final ? [] : [3, 3]);
       g.beginPath(); g.moveTo(Math.round(ox) + 0.5, oy + 7); g.lineTo(Math.round(ox) + 0.5, H); g.stroke(); g.setLineDash([]);
-      g.beginPath(); g.moveTo(ox, oy - 5.5); g.lineTo(ox + 5.5, oy); g.lineTo(ox, oy + 5.5); g.lineTo(ox - 5.5, oy); g.closePath();
+      g.beginPath(); g.moveTo(ox, oy - 6); g.lineTo(ox + 6, oy); g.lineTo(ox, oy + 6); g.lineTo(ox - 6, oy); g.closePath();
       g.fillStyle = o.final ? ink("primary") : cssColor("var(--surface-paper)"); g.fill();
       g.strokeStyle = ink("primary"); g.lineWidth = 1.25; g.stroke();
     }
@@ -345,7 +345,7 @@ export function mount(el, ctx) {
   function box(g, rec, X, y, W) {
     const { timing: tm, size: sz } = rec.data, c = rec.color || ink("primary");
     if (!sz || !fin(sz.median)) {
-      if (tm?.median) { g.strokeStyle = c; g.lineWidth = 1.5; const xx = X(T(tm.median)); g.beginPath(); g.moveTo(xx, 8); g.lineTo(xx, STRIP); g.stroke(); }
+      if (tm?.median) { g.strokeStyle = c; g.lineWidth = 1.5; const xx = X(T(tm.median)); g.beginPath(); g.moveTo(xx, 12); g.lineTo(xx, STRIP); g.stroke(); }
       return;
     }
     const my = y(sz.median), top = y.range()[1];
@@ -367,7 +367,7 @@ export function mount(el, ctx) {
       g.beginPath(); g.moveTo(mx, clampY(sz.i90[1])); g.lineTo(mx, y(sz.i90[0])); g.stroke();
       if (y(sz.i90[1]) < top) caret(g, mx, top, "up");
     }
-    g.fillStyle = c; g.beginPath(); g.arc(mx, my, 3.5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = c; g.beginPath(); g.arc(mx, my, 4, 0, Math.PI * 2); g.fill();
     g.strokeStyle = cssColor("var(--surface-paper)"); g.lineWidth = 1.25; g.stroke();
   }
   function line(g, pts) {
@@ -543,19 +543,24 @@ export function mount(el, ctx) {
   function paintWhen(rec) {
     const g = fitCanvas(rec.when, G.when, ROW), tm = rec.data.timing, xw = G.xw;
     const c = rec.color || (rec.kind === "pool" ? ink("secondary") : ink("primary"));
-    const amax = rec.color ? 0.9 : 0.7;
+    const amax = rec.color ? 0.9 : 0.75;
     if (tm?.probs?.length && tm.dates?.length === tm.probs.length) {
       const pm = Math.max(...tm.probs) || 1;
+      const baseY = ROW - 6, maxH = ROW - 14;
+      g.strokeStyle = cssColor("var(--line-hairline)"); g.lineWidth = 1;
+      g.beginPath(); g.moveTo(PADX, baseY + 0.5); g.lineTo(G.when - PADX, baseY + 0.5); g.stroke();
       tm.dates.forEach((d, i) => {
-        const a = (tm.probs[i] / pm) * amax;
-        if (!(a >= 0.02)) return;
+        const p = tm.probs[i] / pm;
+        if (!(p >= 0.02)) return;
         const x0 = Math.round(xw(T(d) - HALF)), x1 = Math.round(xw(T(d) + HALF));
-        g.fillStyle = alpha(c, a); g.fillRect(x0, 6, Math.max(1, x1 - x0 - 1), ROW - 12);
+        const bh = Math.max(2, Math.round(p * maxH));
+        g.fillStyle = alpha(c, (0.28 + 0.72 * p) * amax);
+        g.fillRect(x0, baseY - bh, Math.max(1, x1 - x0 - 1), bh);
       });
       if (tm.median) {
         const xm = Math.round(xw(T(tm.median))) + 0.5;
         g.strokeStyle = ink("primary"); g.lineWidth = 1.5;
-        g.beginPath(); g.moveTo(xm, 2); g.lineTo(xm, 6); g.moveTo(xm, ROW - 6); g.lineTo(xm, ROW - 2); g.stroke();
+        g.beginPath(); g.moveTo(xm, 2); g.lineTo(xm, 6); g.moveTo(xm, baseY); g.lineTo(xm, ROW - 1); g.stroke();
       }
     } else if (tm?.i90 || tm?.i50) {
       intervalBar(g, (iso) => xw(T(iso)), tm.i90, tm.i50, tm.median, c, Infinity);
@@ -580,20 +585,20 @@ export function mount(el, ctx) {
     const at = (v) => Math.min(xmax, s(v));
     g.lineCap = "butt";
     if (i90) {
-      g.strokeStyle = alpha(c, 0.7); g.lineWidth = 1;
-      g.beginPath(); g.moveTo(at(i90[0]), y + 0.5); g.lineTo(at(i90[1]), y + 0.5); g.stroke();
-      if (s(i90[1]) > xmax + 0.5) caret(g, xmax + 4, y + 0.5, "right");
+      g.strokeStyle = alpha(c, 0.72); g.lineWidth = 1.5;
+      g.beginPath(); g.moveTo(at(i90[0]), y); g.lineTo(at(i90[1]), y); g.stroke();
+      if (s(i90[1]) > xmax + 0.5) caret(g, xmax + 4, y, "right");
     }
     if (i50) {
-      g.strokeStyle = alpha(c, 0.55); g.lineWidth = 6;
+      g.strokeStyle = alpha(c, 0.58); g.lineWidth = 8;
       const a = at(i50[0]), b = at(i50[1]);
       g.beginPath(); g.moveTo(a, y); g.lineTo(Math.max(b, a + 2), y); g.stroke();
     }
     if (med != null) {
       const xm = at(med);
       if (fin(xm)) {
-        g.fillStyle = c; g.beginPath(); g.arc(xm, y, 3.5, 0, Math.PI * 2); g.fill();
-        g.strokeStyle = cssColor("var(--surface-paper)"); g.lineWidth = 1.25; g.stroke();
+        g.fillStyle = c; g.beginPath(); g.arc(xm, y, 4.5, 0, Math.PI * 2); g.fill();
+        g.strokeStyle = cssColor("var(--surface-paper)"); g.lineWidth = 1.5; g.stroke();
       }
     }
   }

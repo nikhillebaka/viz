@@ -94,8 +94,8 @@ class PreScoreStore:
     def _model_parquet_and_sig(
         self, model_id: str, model_info: Dict[str, Any]
     ) -> Tuple[Optional[Path], Optional[List[Any]]]:
-        if model_info.get("is_synthetic"):
-            # Only cache persistent/on-disk models; synthetic ensembles are cheap or dynamically edited
+        if model_info.get("is_ephemeral") or model_info.get("is_synthetic") or model_info.get("is_uploaded"):
+            # Only cache persistent/on-disk models; synthetic ensembles and visitor uploads are evaluated in memory
             return None, None
         if "raw_name" in model_info:
             raw_id = str(model_info["raw_name"])
@@ -188,7 +188,7 @@ class PreScoreStore:
 
         def _needs_prescore_check(mid: str) -> bool:
             info = all_models.get(mid)
-            if not info or info.get("is_synthetic"):
+            if not info or info.get("is_ephemeral") or info.get("is_synthetic") or info.get("is_uploaded"):
                 return False
             ots = info.get("output_types") or []
             if ots and "quantile" not in ots and "sample" not in ots and not info.get("from_samples"):

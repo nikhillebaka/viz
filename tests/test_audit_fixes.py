@@ -258,6 +258,21 @@ class TestWebAndSecurityFixes(unittest.TestCase):
         fake_handler._mgr = lambda: _StubMgr(dataclasses.replace(base_cfg, trusted_proxy_hops=2))
         self.assertEqual(fake_handler._client_ip(), "198.51.100.7")
 
+        # Multiple X-Forwarded-For header lines joined safely, while X-Real-IP alone is ignored
+        multi_xff = Message()
+        multi_xff["X-Forwarded-For"] = "203.0.113.10"
+        multi_xff["X-Forwarded-For"] = "198.51.100.8, 10.0.0.6"
+        multi_xff["X-Real-IP"] = "1.2.3.4"
+        fake_handler.headers = multi_xff
+        fake_handler._mgr = lambda: _StubMgr(dataclasses.replace(base_cfg, trusted_proxy_hops=1))
+        self.assertEqual(fake_handler._client_ip(), "10.0.0.6")
+        fake_handler._mgr = lambda: _StubMgr(dataclasses.replace(base_cfg, trusted_proxy_hops=2))
+        self.assertEqual(fake_handler._client_ip(), "198.51.100.8")
+        no_xff = Message()
+        no_xff["X-Real-IP"] = "1.2.3.4"
+        fake_handler.headers = no_xff
+        self.assertEqual(fake_handler._client_ip(), "10.244.0.1")
+
     def test_cookie_parsing_resilience_unicode_and_tamper(self):
         with mock.patch.dict(
             os.environ,
@@ -463,9 +478,18 @@ class TestWebAndSecurityFixes(unittest.TestCase):
                     self.assertTrue(st_data["auth"]["authenticated"])
                     self.assertEqual(st_data["auth"]["email"], "alice@umass.edu")
 
-                # /auth/logout clears viz_user cookie (Max-Age=0) and sets private cache headers
-                with self.assertRaises(urllib.error.HTTPError) as lo_ctx:
+                # GET /auth/logout is rejected in web mode (405 Method Not Allowed) to prevent logout CSRF
+                with self.assertRaises(urllib.error.HTTPError) as lo_get_ctx:
                     opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/auth/logout"), timeout=5)
+                try:
+                    self.assertEqual(lo_get_ctx.exception.code, 405)
+                    self.assertEqual(lo_get_ctx.exception.headers.get("Allow"), "POST")
+                finally:
+                    lo_get_ctx.exception.close()
+
+                # POST /auth/logout clears viz_user cookie (Max-Age=0) and sets private cache headers
+                with self.assertRaises(urllib.error.HTTPError) as lo_ctx:
+                    opener.open(urllib.request.Request(f"http://127.0.0.1:{port}/auth/logout", data=b"", method="POST"), timeout=5)
                 lo_resp = lo_ctx.exception
                 try:
                     self.assertEqual(lo_resp.code, 302)

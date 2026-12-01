@@ -41,11 +41,38 @@ const KIND = { individual: "Individual", ensemble: "Ensemble", baseline: "Baseli
 // typed search: "team:umass", "data:nssp"; keys and their spellings
 const TOKEN = { team: "team", family: "family", fam: "family", source: "source", src: "source", hub: "source", kind: "kind", type: "kind", data: "input", input: "input", inputs: "input" };
 export const WHEN = Object.freeze({ season: "This season", round: "This round", any: "Any time" });
-const isLocal = (m) => m.source === "local" || m.source === "synthetic";
+const describe = (manifest, m) => (
+  typeof manifest?.describeSource === "function"
+    ? manifest.describeSource(m)
+    : {
+      kind: m?.source || "repo",
+      key: m?.source === "hub" ? `hub:${m.hub}` : (m?.source || "repo"),
+      label: manifest?.sourceLabel?.(m) || "",
+      pickerSection: m?.source === "hub" ? (manifest?.sourceLabel?.(m) || "Hub")
+        : m?.source === "local" ? "Local"
+        : m?.source === "uploaded" ? "Your models"
+        : m?.source === "synthetic" ? "Combined here"
+        : "This repo",
+      rank: m?.source === "repo" || !m?.source ? 0
+        : m?.source === "local" ? 1
+        : m?.source === "uploaded" ? 2
+        : m?.source === "synthetic" ? 3
+        : 4 + Math.max(0, (manifest?.hubs || []).findIndex((x) => x.id === m?.hub)),
+      isLocal: m?.source === "local" || m?.source === "synthetic",
+    }
+);
 
 /* ================================================================ pure: the catalog */
 
 const catalogs = new WeakMap(); // manifest → Map<target, catalog>
+
+/** Drop cached picker catalogs (and designated marks) for a manifest after in-place metadata updates. */
+export function invalidatePickerCatalog(manifest) {
+  if (manifest) {
+    catalogs.delete(manifest);
+    marks.delete(manifest);
+  }
+}
 
 /**
  * Everything about the listed models that depends only on the manifest and the target: who is listed
@@ -94,7 +121,7 @@ const LAST = "Not stated", OTHER = "Other";
  * @returns {{ source: string[], family: string[], team: string[], kind: string[], input: string[] }}
  */
 export function facetsOf(manifest, m) {
-  const source = m.source === "hub" ? manifest.sourceLabel(m) || "Hub" : m.source === "local" ? "Local" : m.source === "synthetic" ? "Combined here" : "This repo";
+  const source = describe(manifest, m).pickerSection;
   return {
     source: [source],
     family: [m.family || LAST],
@@ -135,7 +162,7 @@ export function matcher(manifest, cat, query, sel) {
   const selected = new Set(sel?.selected || []), charted = new Set((sel?.charted || []).map((c) => c.id));
   const sets = {
     designated: (id) => !!manifest.modelById.get(id)?.designated,
-    local: (id) => isLocal(manifest.modelById.get(id) || {}),
+    local: (id) => describe(manifest, manifest.modelById.get(id) || {}).isLocal,
     selected: (id) => selected.has(id),
     charted: (id) => charted.has(id),
   };
@@ -158,7 +185,7 @@ export function linesOf(manifest, cat) {
   for (const id of cat.ids) {
     const m = manifest.modelById.get(id) || {};
     if (!m.family) continue;
-    const key = `${m.source === "hub" ? `hub:${m.hub}` : m.source}|${m.team || ""}|${m.family}`;
+    const key = `${describe(manifest, m).key}|${m.team || ""}|${m.family}`;
     if (!by.has(key)) by.set(key, { key, title: m.family, team: m.team || "", ids: [] });
     by.get(key).ids.push(id);
   }
@@ -230,8 +257,8 @@ export function browse(manifest, { target, season, query = "", sel = null, set =
   const ids = cat.ids.filter((id) => !out(id) && pass(id));
   const shownSet = new Set(ids);
 
-  // sections by source: this repo, local, combined here, then each hub in the manifest's order
-  const srcRank = (id) => { const s = m(id).source; return s === "repo" ? 0 : s === "local" ? 1 : s === "synthetic" ? 2 : 3 + Math.max(0, (manifest.hubs || []).findIndex((x) => x.id === m(id).hub)); };
+  // sections by source: this repo, local, your models, combined here, then each hub in the manifest's order
+  const srcRank = (id) => describe(manifest, m(id)).rank;
   const bySrc = new Map();
   for (const id of ids) {
     const k = `${srcRank(id)}|${cat.facets.get(id).source[0]}`;
@@ -326,7 +353,8 @@ registerCacheClear(() => { lastPickerHub = null; resetPickerSession(); });
  * @param {{ manifest: object, store: object, chart?: object | null }} ctx
  * @returns {object | null} the layer, or null when this call closed it
  */
-export function openModelPicker(anchor, { manifest, store, chart = null }) {
+export function openModelPicker(anchor, ctx) {
+  const { manifest, store, chart = null } = ctx;
   const hubKey = manifest?.hub_id || "";
   if (lastPickerHub !== null && lastPickerHub !== hubKey) resetPickerSession();
   lastPickerHub = hubKey;
@@ -363,6 +391,19 @@ export function openModelPicker(anchor, { manifest, store, chart = null }) {
       const preview = h("aside", { class: "mb-preview", "aria-live": "polite" });
       const tray = h("div", { class: "pk-tray", role: "list", "aria-label": "Selected models" });
       const count = h("span", { class: "pk-count" });
+      const addModel = manifest.mode === "web"
+        ? h("button", {
+          type: "button",
+          class: "c-link",
+          onclick: () => {
+            lay.close(false);
+            const hubAnchor = document.querySelector(".app-more") || anchor;
+            import("./Hubs.js")
+              .then((x) => x.openHubs(hubAnchor, { ...ctx, initialUploadTab: "model" }))
+              .catch((err) => console.error("viz: Add model could not open", err));
+          },
+        }, "Add model…")
+        : null;
       const combine = h("button", { type: "button", class: "c-link pk-combine", hidden: true, onclick: () => {
         lay.close(false);
         import("./Ensemble.js").then((x) => x.openCombine(anchor, { manifest, store })).catch((err) => console.error("viz: Combine could not open", err));
@@ -373,7 +414,7 @@ export function openModelPicker(anchor, { manifest, store, chart = null }) {
         const picks = (manifest.recommended || []).filter((id) => id !== baseId && manifest.modelById.has(id)).slice(0, 3);
         setSel(S.create({ selected: picks, showAll: sel.showAll, baseline: sel.baseline }));
       } }, "Reset");
-      const foot = h("div", { class: "pk-foot" }, tray, h("div", { class: "pk-foot-line" }, count, h("span", { class: "pk-acts" }, combine, reset)));
+      const foot = h("div", { class: "pk-foot" }, tray, h("div", { class: "pk-foot-line" }, count, h("span", { class: "pk-acts" }, addModel, combine, reset)));
       body.append(
         h("div", { class: "pk-head mb-head" }, h("label", { class: "c-search", html: icon.search }, input), when, base),
         suggest,
@@ -502,7 +543,7 @@ export function openModelPicker(anchor, { manifest, store, chart = null }) {
     els.tray.hidden = !ids.length;
     const n = sel.selected.length, c = sel.charted.length;
     els.count.textContent = `${n} selected · ${c} charted`;
-    els.combine.hidden = manifest?.mode === "web" || n < 2;
+    els.combine.hidden = n < 2;
   }
 
   /* ---------------- the preview ---------------- */
@@ -512,12 +553,13 @@ export function openModelPicker(anchor, { manifest, store, chart = null }) {
     if (hover?.line) {
       const it = g.groups.flatMap((x) => x.items).find((x) => x.type === "line" && x.key === hover.line);
       if (it) {
-        p.replaceChildren(
+        p.replaceChildren(...[
           h("div", { class: "mb-pv-kicker" }, `${it.team} · line`),
           h("div", { class: "mb-pv-title" }, it.title),
           h("div", { class: "mb-pv-sub" }, `${it.all} variants${it.ids.length !== it.all ? ` · ${it.ids.length} shown` : ""}`),
           it.parts.length ? h("div", { class: "mb-pv-block" }, h("div", { class: "mb-pv-label" }, "Told apart by"), h("div", { class: "mb-pv-tags" }, ...it.parts.slice(0, 14).map((x) => h("span", { class: "mb-pv-tag" }, x.part)))) : null,
-          h("div", { class: "mb-pv-acts" }, h("button", { type: "button", class: "c-link", "data-lall": it.key }, it.ids.every((x) => sel.selected.includes(x)) ? "Deselect all" : `Select ${it.ids.length}`)));
+          h("div", { class: "mb-pv-acts" }, h("button", { type: "button", class: "c-link", "data-lall": it.key }, it.ids.every((x) => sel.selected.includes(x)) ? "Deselect all" : `Select ${it.ids.length}`)),
+        ].filter(Boolean));
         return;
       }
     }
@@ -542,9 +584,9 @@ export function openModelPicker(anchor, { manifest, store, chart = null }) {
       ["Kind", m.kind ? m.kind[0].toUpperCase() + m.kind.slice(1) : ""],
       ["Seasons", span(manifest, m.seasons)],
       ["Rounds", m.rounds ? String(m.rounds) : ""],
-      ["Source", manifest.sourceLabel(m) || "This repo"],
+      ["Source", describe(manifest, m).label || describe(manifest, m).pickerSection],
     ].filter(([, v]) => v);
-    p.replaceChildren(
+    p.replaceChildren(...[
       h("div", { class: "mb-pv-kicker" }, [m.team, designatedMarks(manifest).has(id) ? "designated" : null].filter(Boolean).join(" · ")),
       h("div", { class: "mb-pv-title" }, label),
       m.name ? h("div", { class: "mb-pv-sub" }, m.name) : null,
@@ -554,7 +596,8 @@ export function openModelPicker(anchor, { manifest, store, chart = null }) {
       h("div", { class: "mb-pv-acts" },
         h("button", { type: "button", class: "c-link", "data-pv-sel": id }, picked ? "Deselect" : "Select"),
         h("button", { type: "button", class: "c-link", "data-pv-chart": id }, charted ? "Take off chart" : "Chart"),
-        h("button", { type: "button", class: "c-link", "data-model-sheet": id }, "Open page →")));
+        h("button", { type: "button", class: "c-link", "data-model-sheet": id }, "Open page →")),
+    ].filter(Boolean));
   }
 
   function setHover(next) {

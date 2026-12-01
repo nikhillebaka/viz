@@ -13,12 +13,14 @@ import {
 } from "./lib/api.js";
 import { createStore } from "./lib/store.js";
 import { h, onThemeChange, storage } from "./lib/dom.js";
+import { feedbackFooter } from "./lib/about.js";
 import { DAY, parseIso } from "./lib/scale.js";
 import { activeLayer } from "./ui/floating.js";
 import { setHubsContext } from "./features/Hubs.js";
 import { fromLists, chartedBySlot, setShowAll, setBaseline, isCharted, chart } from "./features/selection.js";
 import { KEYS, defaults, defaultDate, defaultDims, targetDimSpecs, parseUrl, expandSearch, syncUrl, parseLevels, isValidScoreCol, sanitizeScoresForTarget } from "./features/url.js";
 import { mountShell, storedTheme } from "./features/Shell.js";
+import { mapPlaceLocation } from "./features/TargetMenu.js";
 import { parseLayers } from "./features/chart/layers.js";
 import { classifyHubGeo } from "./geo/picker_geo.js";
 
@@ -74,7 +76,7 @@ function fromStorage(manifest) {
     out.sel = fromLists({
       selected: s.selected.filter(ok),
       charted: Array.isArray(s.charted) ? s.charted.map((id) => (ok(id) ? id : null)) : [],
-      showAll: !!s.showAll, baseline: s.baseline !== false,
+      showAll: !!s.showAll, baseline: !!s.baseline,
     });
   }
   const levels = storage.get("viz.levels");
@@ -134,12 +136,12 @@ async function renderWelcome(manifest) {
   document.querySelector(".app-progress")?.classList.add("is-done");
   root.className = "app is-ready";
 
-  const [{ glass }, { pill, icon }, { mountMore }, { openHubs, mountPublicHubs }, { loadWebStatus }, { renderWebUploadSection }] = await Promise.all([
+  const [{ glass }, { pill, icon }, { mountMore }, { openHubs, mountPublicHubs }, { createWebUploadCallbacks, loadWebStatus }, { renderWebUploadSection, isUploaderActive }] = await Promise.all([
     import("./ui/glass.js"),
     import("./ui/controls.js"),
     import("./features/More.js"),
     import("./features/Hubs.js"),
-    import("./lib/api.js"),
+    import("./lib/webApi.js"),
     import("./features/WebUpload.js"),
   ]);
 
@@ -177,6 +179,7 @@ async function renderWelcome(manifest) {
       h("div", { class: "app-welcome-actions" }, actionBtn),
       hubless ? h("code", { class: "app-welcome-cmd" }, "./run.sh --hub /path/to/hub") : null));
   }
+  let onMounted = null;
   if (localMode) {
     const listHost = h("div", { class: "app-welcome-hubs" });
     welcomeBits.push(h("div", { class: "app-welcome-section" }, h("span", { class: "app-welcome-label" }, "Public hubs"), listHost));
@@ -193,38 +196,28 @@ async function renderWelcome(manifest) {
       auth: ws?.auth || null,
       limits: ws?.limits || null,
       owned: (ws?.workspaces?.all || []).map((w) => [w.id, w.state, w.bytes, w.tier]),
+      models: (ws?.uploaded_models || []).map((m) => [m.hub_id, m.model_id, m.has_metadata]),
+      pubSynced: (ws?.scheduler?.hubs || []).filter((x) => x.synced).map((x) => x.id),
       used: ws?.workspaces?.user_used_bytes || 0,
     });
 
     const mountUpload = (ws) => {
+      const hubOptions = (ws?.scheduler?.hubs || [])
+        .filter((x) => x.synced)
+        .map((x) => ({ id: `remote_${x.id}`, label: x.label || x.id }));
       uploadHost.replaceChildren(
-        h("span", { class: "app-welcome-label" }, "Your local hub"),
+        h("span", { class: "app-welcome-label" }, "Your models & hubs"),
         renderWebUploadSection({
           webStatus: ws,
           currentHubId: manifest.hub_id || null,
           compact: true,
-          onOpenHub: (id) => location.assign(`/next/?hub=${encodeURIComponent(id)}`),
-          onUploaded: (res) => {
-            const id = res?.hub?.id;
-            location.assign(id ? `/next/?hub=${encodeURIComponent(id)}` : "/next/");
-          },
-          onDeleteHub: async (id) => {
-            const res = await fetch("/api/web/workspaces/delete", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ id }),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.error || `Could not delete workspace (HTTP ${res.status})`);
-            lastUploadSig = "";
-            if (id === manifest.hub_id) {
-              setActiveHub(null);
-              location.assign("/next/");
-              return;
-            }
-            await drawWebWelcome();
-          },
-          onCancelled: () => { lastUploadSig = ""; drawWebWelcome(); },
+          hubOptions,
+          ...createWebUploadCallbacks({
+            currentHubId: manifest.hub_id || null,
+            isWelcome: true,
+            onStatusUpdated: async () => { lastUploadSig = ""; await drawWebWelcome(); },
+            onRefresh: () => { lastUploadSig = ""; return drawWebWelcome(); },
+          }),
         }),
       );
     };
@@ -236,35 +229,46 @@ async function renderWelcome(manifest) {
       const ws = await loadWebStatus().catch(() => null);
       if (gen !== pollGen || !document.body.contains(uploadHost)) return;
       const sig = statusSig(ws);
-      if (!uploadHost.children.length || (sig !== lastUploadSig && !uploadHost.querySelector(".mo-progress"))) {
+      if (!uploadHost.children.length || (sig !== lastUploadSig && !isUploaderActive())) {
         lastUploadSig = sig;
         mountUpload(ws);
       }
+      const autoSync = ws?.scheduler?.auto_sync !== false;
       const pubHubs = ws?.scheduler?.hubs || [];
       if (pubHubs.length) {
         pubHost.replaceChildren(
           h("span", { class: "app-welcome-label" }, "Public hubs"),
-          h("div", { class: "app-welcome-hubs" }, ...pubHubs.map((x) => h("div", { class: "app-welcome-hub", "data-hub": x.id },
-            h("div", { class: "app-welcome-hub-text" },
-              h("span", { class: "app-welcome-hub-name" }, x.label),
-              h("span", { class: "app-welcome-hub-meta" }, x.synced
-                ? `${(x.models || 0).toLocaleString()} models ready`
-                : x.syncing ? "Syncing public data…" : "Queued for auto-sync")),
-            x.synced
-              ? h("button", { type: "button", class: "c-link mo-web-act", onclick: () => location.assign(`/next/?hub=${encodeURIComponent(`remote_${x.id}`)}`) }, "Open")
-              : null))),
+          h("div", { class: "app-welcome-hubs" }, ...pubHubs.map((x) => {
+            const metaText = x.synced
+              ? `${(x.models || 0).toLocaleString()} models ready`
+              : x.syncing
+                ? "Syncing public data…"
+                : x.error
+                  ? x.error
+                  : autoSync ? "Queued for auto-sync" : "Not synced · auto-sync off";
+            return h("div", { class: "app-welcome-hub", "data-hub": x.id },
+              h("div", { class: "app-welcome-hub-text" },
+                h("span", { class: "app-welcome-hub-name" }, x.label),
+                h("span", { class: ["app-welcome-hub-meta", x.error && !x.synced && "is-error"] }, metaText)),
+              x.synced
+                ? h("button", { type: "button", class: "c-link mo-web-act", onclick: () => location.assign(`/next/?hub=${encodeURIComponent(`remote_${x.id}`)}`) }, "Open")
+                : null);
+          })),
         );
       }
-      if (!pubHubs.some((x) => x.synced) && document.body.contains(uploadHost)) {
+      if ((ws?.scheduler?.running || (autoSync && pubHubs.some((x) => !x.synced && !x.error))) && document.body.contains(uploadHost)) {
         clearTimeout(pollTimer);
         pollTimer = setTimeout(drawWebWelcome, 3500);
       }
     };
-    drawWebWelcome();
+    onMounted = drawWebWelcome;
   }
-  const welcome = h("main", { class: "app-welcome" }, h("div", { class: "app-welcome-card" }, ...welcomeBits));
+  const welcome = h("main", { class: "app-welcome" },
+    h("div", { class: "app-welcome-card" }, ...welcomeBits),
+    feedbackFooter("app-welcome-foot"));
 
   root.replaceChildren(welcome, fixed);
+  onMounted?.();
 }
 
 function nearestWithin(iso, rounds, maxDays = 21) {
@@ -278,53 +282,27 @@ function nearestWithin(iso, rounds, maxDays = 21) {
   return bd <= maxDays * DAY ? best : null;
 }
 
-function resolveMappedLocation(nextMan, catalog, prevHubId, prevLocId, explicitLoc, targetId = null, nextStored = null) {
-  const tMeta = targetId ? nextMan.targetById.get(targetId) : null;
-  const allowed = Array.isArray(tMeta?.locations) && tMeta.locations.length ? new Set(tMeta.locations) : null;
-  const validLoc = (id) => !!id && nextMan.locationById.has(id) && (!allowed || allowed.has(id));
+function applySingleModelFocus(manifest, { model, target, date, sel, explicitDate = false }) {
+  if (!model || !manifest.modelById.has(model)) return { sel, date };
+  const mInfo = manifest.modelById.get(model);
+  let nextDate = date;
+  if (!explicitDate && mInfo?.last && (!nextDate || (mInfo.first && nextDate < mInfo.first) || nextDate > mInfo.last)) {
+    nextDate = nearestWithin(mInfo.last, manifest.allRounds, 21) || nextDate;
+  }
+  const effBase = manifest.baselineFor?.(target, nextDate) ?? manifest.baseline;
+  const nextSel = model === effBase ? setBaseline(sel, true) : chart(sel, model);
+  return { sel: nextSel, date: nextDate };
+}
 
-  if (validLoc(explicitLoc)) return explicitLoc;
-  const places = catalog?.places || {};
-  let prevPlace = null;
-  if (prevLocId) {
-    for (const p of Object.values(places)) {
-      if (p.hubs?.some((ent) => ent.hub_id === prevHubId && ent.location_id === prevLocId)) {
-        prevPlace = p;
-        break;
-      }
-    }
-    if (!prevPlace && places[prevLocId]) prevPlace = places[prevLocId];
-  }
-  if (prevPlace) {
-    const direct = prevPlace.hubs?.find((ent) => ent.hub_id === nextMan.hub_id && validLoc(ent.location_id));
-    if (direct) return direct.location_id;
-    for (const childKey of prevPlace.children || []) {
-      const child = places[childKey];
-      const childEnt = child?.hubs?.find((ent) => ent.hub_id === nextMan.hub_id && validLoc(ent.location_id));
-      if (childEnt) return childEnt.location_id;
-    }
-    // Walk up parent hierarchy (e.g. Boston -> MA -> US)
-    const seen = new Set([prevPlace.key]);
-    let cur = prevPlace;
-    while (cur?.parent_key && places[cur.parent_key] && !seen.has(cur.parent_key)) {
-      cur = places[cur.parent_key];
-      seen.add(cur.key);
-      const pEnt = cur.hubs?.find((ent) => ent.hub_id === nextMan.hub_id && validLoc(ent.location_id));
-      if (pEnt) return pEnt.location_id;
-    }
-  }
-  if (validLoc(prevLocId)) return prevLocId;
-  if (validLoc(nextStored?.location)) return nextStored.location;
-  const geoLoc = storage.get(geoKey(nextMan));
-  if (validLoc(geoLoc)) return geoLoc;
-  const def = defaults(nextMan);
-  if (validLoc(tMeta?.default_location)) return tMeta.default_location;
-  if (validLoc(def.location)) return def.location;
-  if (allowed) {
-    const firstAllowed = tMeta.locations.find((id) => nextMan.locationById.has(id));
-    if (firstAllowed) return firstAllowed;
-  }
-  return nextMan.locations?.[0]?.id ?? null;
+function resolveMappedLocation(nextMan, catalog, prevHubId, prevLocId, explicitLoc, targetId = null, nextStored = null, prevCanonicalId = null) {
+  return mapPlaceLocation(nextMan, catalog, prevHubId, prevLocId, {
+    explicitLoc,
+    targetId,
+    nextStoredLocation: nextStored?.location ?? null,
+    geoLoc: storage.get(geoKey(nextMan)),
+    defaultLocation: defaults(nextMan).location,
+    prevCanonicalId,
+  });
 }
 
 function stripAppQueryParams(oldMan) {
@@ -332,7 +310,7 @@ function stripAppQueryParams(oldMan) {
   for (const t of oldMan?.targets || []) for (const s of targetDimSpecs(t)) dimKeys.add(`dim_${s.name}`);
   const cur = new URLSearchParams(location.search);
   const keep = new URLSearchParams();
-  for (const [k, v] of cur) if (!KEYS.includes(k) && !dimKeys.has(k)) keep.append(k, v);
+  for (const [k, v] of cur) if (!KEYS.includes(k) && k !== "model" && !dimKeys.has(k)) keep.append(k, v);
   const qs = keep.toString();
   history.replaceState(history.state, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
 }
@@ -354,7 +332,6 @@ function mountContext(manifest, { catalog = null, stateOverride = null, initialU
     ...(manifest.hub_id ? { hub: manifest.hub_id } : {}),
     ...def,
     outcome: true,
-    layers: [],
     trajectories: false,
     theme: storedTheme(),
     ...stored,
@@ -425,9 +402,15 @@ function mountContext(manifest, { catalog = null, stateOverride = null, initialU
         }
         if (model && manifest.modelById.has(model)) {
           const effT = nextT || cur.target;
-          const effBase = manifest.baselineFor?.(effT, patch.date || cur.date) ?? manifest.baseline;
-          const nextSel = model === effBase ? setBaseline(cur.sel, true) : chart(cur.sel, model);
-          if (nextSel !== cur.sel) patch.sel = nextSel;
+          const focused = applySingleModelFocus(manifest, {
+            model,
+            target: effT,
+            date: patch.date || cur.date,
+            sel: cur.sel,
+            explicitDate: Boolean(date),
+          });
+          if (focused.date && focused.date !== (patch.date || cur.date)) patch.date = focused.date;
+          if (focused.sel !== cur.sel) patch.sel = focused.sel;
         }
         if (Object.keys(patch).length) store.set(patch);
         return;
@@ -467,14 +450,22 @@ function mountContext(manifest, { catalog = null, stateOverride = null, initialU
       if (!resolvedT) resolvedT = nextDef.target;
       if (prev.location && manifest.locationById.has(prev.location)) storage.set(geoKey(manifest), prev.location);
       const nextStored = fromStorage(nextMan);
-      const resolvedLoc = resolveMappedLocation(nextMan, nextCat, manifest.hub_id, prev.location, nextLoc, resolvedT, nextStored);
+      const prevCanonicalId = prev.location ? (manifest.locationById.get(prev.location)?.canonical_id || null) : null;
+      const resolvedLoc = resolveMappedLocation(nextMan, nextCat, manifest.hub_id, prev.location, nextLoc, resolvedT, nextStored, prevCanonicalId);
       let nextSel = nextStored.sel || nextDef.sel;
-      const resolvedDate = (date && nearestWithin(date, nextMan.allRounds, 21))
+      let resolvedDate = (date && nearestWithin(date, nextMan.allRounds, 21))
         || nearestWithin(prev.date, nextMan.allRounds, 21)
         || defaultDate(nextMan, nextSel);
       if (model && nextMan.modelById.has(model)) {
-        const nextBase = nextMan.baselineFor?.(resolvedT, resolvedDate) ?? nextMan.baseline;
-        nextSel = model === nextBase ? setBaseline(nextSel, true) : chart(nextSel, model);
+        const focused = applySingleModelFocus(nextMan, {
+          model,
+          target: resolvedT,
+          date: resolvedDate,
+          sel: nextSel,
+          explicitDate: Boolean(date),
+        });
+        resolvedDate = focused.date;
+        nextSel = focused.sel;
       }
 
       if (keepGlobe && window.location.hash !== "#globe") {
@@ -505,12 +496,26 @@ function mountContext(manifest, { catalog = null, stateOverride = null, initialU
     },
   };
 
+  const landingSearch = location.search;
+  const landingHash = location.hash;
   setHubsContext(ctx);
   liveCtx = ctx;
   const shell = mountShell(root, ctx, { pickLocation: state.location == null });
   const stopUrl = syncUrl(store, manifest);
   const stopPersist = persist(store, manifest);
+  let onboard = null;
+  if (!stateOverride && manifest.mode === "web" && !storage.get("viz.onboarded") && !landingSearch && !landingHash) {
+    import("./features/Onboarding.js")
+      .then((m) => {
+        if (liveCtx === ctx && m.shouldShowOnboarding(manifest, { seen: !!storage.get(m.ONBOARD_KEY), search: landingSearch, hash: landingHash })) {
+          onboard = m.openOnboarding(ctx);
+        }
+      })
+      .catch(() => {});
+  }
   activeUnmount = ({ flush = true } = {}) => {
+    onboard?.close?.(false);
+    onboard = null;
     stopUrl({ flush });
     stopPersist();
     shell.destroy();
@@ -567,11 +572,36 @@ async function boot() {
 
   const initialSearch = await expandSearch(location.search);
   const initialUrl = parseUrl(initialSearch, manifest);
+  const qParams = new URLSearchParams(initialSearch);
+  const urlModelsRaw = qParams.get("models");
+  const urlModelsList = (urlModelsRaw || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const missingSynth = urlModelsList.filter((id) => id.startsWith("synth_") && !manifest.modelById.has(id));
+  if (missingSynth.length && urlModelsRaw?.trim() !== "none" && initialUrl.sel?.selected?.length === 0) {
+    delete initialUrl.sel;
+  }
+  const urlSingleModel = qParams.get("model");
+  if (urlSingleModel && manifest.modelById.has(urlSingleModel) && !initialUrl.sel) {
+    const storedSel = fromStorage(manifest).sel || defaults(manifest).sel;
+    const d0 = initialUrl.date || defaultDate(manifest, storedSel);
+    const focused = applySingleModelFocus(manifest, {
+      model: urlSingleModel,
+      target: initialUrl.target || defaults(manifest).target,
+      date: d0,
+      sel: storedSel,
+      explicitDate: Boolean(initialUrl.date),
+    });
+    initialUrl.sel = focused.sel;
+    if (!initialUrl.date && focused.date && focused.date !== d0) initialUrl.date = focused.date;
+  }
   mountContext(manifest, { catalog, initialUrl });
+
+  if (missingSynth.length) {
+    import("./ui/controls.js").then(({ toast }) => toast("This link included a temporary ensemble that isn't in your session", { tone: "info", duration: 10000 }));
+  }
 
   // a link that names models from a live hub that isn't synced here: say so, with a way to sync it
   {
-    const named = (new URLSearchParams(initialSearch).get("models") || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const named = urlModelsList;
     const missing = named.filter((id) => /^[a-z][a-z0-9_]*:/.test(id) && !id.startsWith("local:") && !manifest.modelById.has(id));
     if (missing.length && manifest.mode !== "web") {
       const hubId = missing[0].split(":")[0], hub = (manifest.hubs || []).find((x) => x.id === hubId);

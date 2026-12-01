@@ -279,7 +279,7 @@ export function openLocationPicker(anchor, ctx) {
             h("div", { class: "c-tile-grid lp-tiles" }, tiles),
             offMap.length ? h("div", { class: "lp-chips" }, offMap.map((l) => place(l, ["c-chip", l.id === current && "on"], l.name || l.id))) : null,
           ].filter(Boolean));
-        body.append(h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map);
+        body.append(...[h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map].filter(Boolean));
 
         const byAbbr = new Map(onMap.map((l, i) => [l.abbr, tiles[i]]));
         const mapItems = () => [...map.querySelectorAll("[data-loc]")];
@@ -381,7 +381,7 @@ export function openLocationPicker(anchor, ctx) {
       // Contextual non-US-states modes (Europe squircles, MetroCast 15-state + SVG HSAs, or generic list)
       const resultsBox = h("div", { class: "lp-results", hidden: true });
       const map = h("div", { class: "lp-map", role: "group", "aria-label": "Locations" });
-      body.append(h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map);
+      body.append(...[h("label", { class: "c-search", html: icon.search }, input), chips, resultsBox, map].filter(Boolean));
 
       let mcStateFips = geoCls.kind === "us-metrocast"
         ? (geoCls.stateFipsOf(current) || (geoCls.coveredStateFips.size === 1 ? [...geoCls.coveredStateFips][0] : null))

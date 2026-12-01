@@ -218,13 +218,16 @@ export function openMenu(anchor, { items, placement = "bottom-start", label = ""
     if (it === "-") { layer.body.appendChild(h("div", { class: "c-menu-sep", role: "separator" })); continue; }
     if (it.header) { layer.body.appendChild(h("div", { class: "c-menu-header", role: "presentation" }, it.header)); continue; }
     const role = it.toggle ? "menuitemcheckbox" : checks ? "menuitemradio" : "menuitem";
+    const labelEl = it.sub
+      ? h("span", { class: "c-menu-text" }, h("span", { class: "c-menu-label" }, it.label), h("span", { class: "c-menu-sub" }, it.sub))
+      : h("span", { class: "c-menu-label" }, it.label);
     const b = h("button", {
-      type: "button", class: ["c-menu-item", it.danger && "danger"], role, tabindex: "-1",
+      type: "button", class: ["c-menu-item", it.sub && "has-sub", it.danger && "danger"], role, tabindex: "-1",
       "aria-checked": role === "menuitem" ? null : String(!!it.checked), "aria-disabled": it.disabled ? "true" : null,
     },
     checks || it.toggle ? h("span", { class: "c-menu-check", html: it.checked ? icon.check : "" }) : null,
     it.icon ? h("span", { class: "c-menu-icon", html: it.icon }) : null,
-    h("span", { class: "c-menu-label" }, it.label),
+    labelEl,
     it.shortcut ? h("kbd", null, it.shortcut) : null,
     it.trailing || null);
     b.addEventListener("click", (e) => {

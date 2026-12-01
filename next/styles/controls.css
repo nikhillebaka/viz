@@ -157,6 +157,12 @@
 .c-menu-check .c-icon { width: var(--size-icon-sm); height: var(--size-icon-sm); }
 .c-menu-icon { display: grid; flex: none; color: var(--ink-secondary); }
 .c-menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c-menu-item.has-sub { padding-block: var(--space-6); }
+.c-menu-text { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: var(--space-2); }
+.c-menu-sub {
+  font-size: var(--text-small); font-weight: var(--weight-regular); color: var(--ink-tertiary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .c-menu-item kbd { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--ink-tertiary); }
 .c-menu-item.danger { color: var(--status-error); }
 .c-menu-sep { height: var(--stroke-hairline); margin: var(--space-6) var(--space-8); background: var(--fill-selected); }

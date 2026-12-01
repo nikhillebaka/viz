@@ -6,6 +6,90 @@ import { openMenu } from "../ui/floating.js";
 import { defaultDims } from "./url.js";
 
 /**
+ * Look up a canonical catalog place entry for a `(hubId, locationId)` pair, falling back to `canonicalId`.
+ * @param {Record<string, object>} places
+ * @param {string | null} hubId
+ * @param {string | null} locationId
+ * @param {string | null} [canonicalId]
+ * @returns {object | null}
+ */
+export function findCatalogPlace(places, hubId, locationId, canonicalId = null) {
+  if (!places || !locationId) return null;
+  for (const p of Object.values(places)) {
+    if (p.hubs?.some((h) => h.hub_id === hubId && h.location_id === locationId)) {
+      return p;
+    }
+  }
+  if (canonicalId && places[canonicalId]) return places[canonicalId];
+  if (places[locationId]) return places[locationId];
+  return null;
+}
+
+/**
+ * Resolve the best matching location ID when switching targets or hubs using canonical place mappings.
+ */
+export function mapPlaceLocation(nextMan, catalog, prevHubId, prevLocId, {
+  explicitLoc = null,
+  targetId = null,
+  nextStoredLocation = null,
+  geoLoc = null,
+  defaultLocation = null,
+  prevCanonicalId = null,
+} = {}) {
+  const tMeta = targetId ? nextMan.targetById.get(targetId) : null;
+  const allowed = Array.isArray(tMeta?.locations) && tMeta.locations.length ? new Set(tMeta.locations) : null;
+  const validLoc = (id) => !!id && nextMan.locationById.has(id) && (!allowed || allowed.has(id));
+
+  if (validLoc(explicitLoc)) return explicitLoc;
+  const places = catalog?.places || {};
+  const prevPlace = findCatalogPlace(places, prevHubId, prevLocId, prevCanonicalId);
+  if (prevPlace) {
+    const direct = prevPlace.hubs?.find((ent) => ent.hub_id === nextMan.hub_id && validLoc(ent.location_id));
+    if (direct) return direct.location_id;
+    const canonMatch = prevPlace.key
+      ? nextMan.locations?.find((loc) => loc.canonical_id === prevPlace.key && validLoc(loc.id))
+      : null;
+    if (canonMatch) return canonMatch.id;
+    for (const childKey of prevPlace.children || []) {
+      const child = places[childKey];
+      const childEnt = child?.hubs?.find((ent) => ent.hub_id === nextMan.hub_id && validLoc(ent.location_id));
+      if (childEnt) return childEnt.location_id;
+    }
+    // Walk up parent hierarchy (e.g. Boston -> MA -> US)
+    const seen = new Set([prevPlace.key]);
+    let cur = prevPlace;
+    while (cur?.parent_key && places[cur.parent_key] && !seen.has(cur.parent_key)) {
+      cur = places[cur.parent_key];
+      seen.add(cur.key);
+      const pEnt = cur.hubs?.find((ent) => ent.hub_id === nextMan.hub_id && validLoc(ent.location_id));
+      if (pEnt) return pEnt.location_id;
+    }
+  }
+  if (validLoc(prevLocId)) return prevLocId;
+  if (validLoc(nextStoredLocation)) return nextStoredLocation;
+  if (validLoc(geoLoc)) return geoLoc;
+  if (validLoc(tMeta?.default_location)) return tMeta.default_location;
+  if (validLoc(defaultLocation)) return defaultLocation;
+  if (allowed) {
+    const firstAllowed = tMeta.locations.find((id) => nextMan.locationById.has(id));
+    if (firstAllowed) return firstAllowed;
+  }
+  return nextMan.locations?.[0]?.id ?? null;
+}
+
+const manifestTargetItems = (manifest, hubId, currentLocationId, currentTargetId) => (manifest?.targets || [])
+  .filter((t) => !t.is_categorical && (!Array.isArray(t.locations) || !currentLocationId || t.locations.includes(currentLocationId)))
+  .map((t) => ({
+    type: "item",
+    key: `${hubId || ""}::${t.id}`,
+    hubId,
+    targetId: t.id,
+    locationId: currentLocationId,
+    label: t.label || t.short || t.id,
+    checked: t.id === currentTargetId,
+  }));
+
+/**
  * Build pure grouped target-menu descriptors for tests and `openTargetMenu`.
  * @param {object | null} catalog  response of GET /api/next/catalog
  * @param {import("../lib/api.js").Manifest} manifest
@@ -18,46 +102,22 @@ export function buildTargetMenuGroups(catalog, manifest, currentLocationId, acti
   const catTargets = catalog?.targets;
   const hubInCatalog = !activeHubId || (catalog?.hubs || []).some((h) => h.id === activeHubId);
   if (!Array.isArray(catTargets) || !catTargets.length) {
-    return (manifest?.targets || [])
-      .filter((t) => !t.is_categorical && (!Array.isArray(t.locations) || !currentLocationId || t.locations.includes(currentLocationId)))
-      .map((t) => ({
-        type: "item",
-        key: `${activeHubId || ""}::${t.id}`,
-        hubId: activeHubId,
-        targetId: t.id,
-        locationId: currentLocationId,
-        label: t.label || t.short || t.id,
-        checked: t.id === currentTargetId,
-      }));
+    return manifestTargetItems(manifest, activeHubId, currentLocationId, currentTargetId);
   }
 
   const activePrivateItems = !hubInCatalog
-    ? (manifest?.targets || [])
-      .filter((t) => !t.is_categorical && (!Array.isArray(t.locations) || !currentLocationId || t.locations.includes(currentLocationId)))
-      .map((t) => ({
-        type: "item",
-        key: `${activeHubId}::${t.id}`,
-        hubId: activeHubId,
-        targetId: t.id,
-        locationId: currentLocationId,
-        label: t.label || t.short || t.id,
-        checked: t.id === currentTargetId,
-      }))
+    ? manifestTargetItems(manifest, activeHubId, currentLocationId, currentTargetId)
     : [];
 
   const places = catalog.places || {};
   const hubById = new Map((catalog.hubs || []).map((h) => [h.id, h]));
 
-  let curPlace = null;
-  for (const p of Object.values(places)) {
-    if (p.hubs?.some((h) => h.hub_id === activeHubId && h.location_id === currentLocationId)) {
-      curPlace = p;
-      break;
-    }
-  }
-  if (!curPlace && currentLocationId && places[currentLocationId]) {
-    curPlace = places[currentLocationId];
-  }
+  const curPlace = findCatalogPlace(
+    places,
+    activeHubId,
+    currentLocationId,
+    manifest?.locationById?.get(currentLocationId)?.canonical_id || null,
+  );
   const SUBNATIONAL_LEVELS = new Set(["hsa", "metro", "borough", "region", "subnational"]);
   const canInheritParent = SUBNATIONAL_LEVELS.has(String(curPlace?.level || "").toLowerCase());
   const parentPlace = canInheritParent && curPlace?.parent_key ? places[curPlace.parent_key] || null : null;

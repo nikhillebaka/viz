@@ -7,13 +7,16 @@
  * sections/scores/detail.js), then what the model is (methods, team, licence, data details, ensemble
  * members). Scores come from the Scores section when it has them (ctx.scores), else one request of its own. */
 import { h, on, safeHref } from "../lib/dom.js";
-import { apiUrl, hubFetch, registerCacheClear } from "../lib/api.js";
+import { apiUrl, clearAllCaches, hubFetch, registerCacheClear } from "../lib/api.js";
+import { attachMetadataFile, deleteUploadedModel } from "../lib/webApi.js";
 import { openPopover, activeLayer, tooltip } from "../ui/floating.js";
 import { icon, slideText, toast } from "../ui/controls.js";
 import { seriesColor } from "../chart/layout.js";
 import { isCharted, slotOf, chart as chartModel, unchart, select, deselect, setBaseline } from "./selection.js";
+import { invalidatePickerCatalog } from "./ModelPicker.js";
 import { fmtDay, horizonUnit } from "../lib/format.js";
 import { parseIso } from "../lib/scale.js";
+import { forgetDetails } from "../sections/scores/data.js";
 
 let open = null; // { layer, show(id), ctx } while the sheet is open
 const sheetMetricsCache = new Map();
@@ -73,6 +76,8 @@ function build(body, ctx) {
   body.append(scroller);
   let id = null, token = 0;
   let fallbackOrder = [];
+  let removeArmed = false;
+  let removeTimer = 0;
 
   // ↑ ↓ step through the leaderboard's order (when the sheet has focus and no text field does)
   body.addEventListener("keydown", (e) => {
@@ -100,6 +105,8 @@ function build(body, ctx) {
 
   function show(next) {
     id = next;
+    removeArmed = false;
+    clearTimeout(removeTimer);
     const my = ++token;
     setHash(id);
     scroller.scrollTop = 0;
@@ -170,9 +177,17 @@ function build(body, ctx) {
     const drawn = base ? st.sel.baseline : isCharted(st.sel, id);
     const color = !drawn ? null : base ? seriesColor("baseline") : seriesColor(slotOf(st.sel, id));
     const selected = base || st.sel.selected.includes(id);
-    const hub = m.source === "hub" ? manifest.hubs?.find((x) => x.id === m.hub)?.short_label || m.hub : null;
-    const line = [m.team, hub ? `${hub} hub` : m.source === "local" ? "Local" : m.source === "synthetic" ? "Ensemble" : "This hub", m.family && `${m.family} family`].filter(Boolean);
-    const badges = [m.designated && "designated", base && "baseline"].filter(Boolean);
+    const src = manifest.describeSource
+      ? manifest.describeSource(m)
+      : {
+        sheetLabel: m.source === "hub" ? `${manifest.hubs?.find((x) => x.id === m.hub)?.short_label || m.hub} hub`
+          : m.source === "local" ? "Local" : m.source === "uploaded" ? "Uploaded" : m.source === "synthetic" ? "Ensemble" : "This hub",
+        badge: m.source === "uploaded" ? "uploaded" : null,
+        isUploaded: m.source === "uploaded",
+      };
+    const srcName = src.sheetLabel;
+    const line = [m.team, srcName, m.family && `${m.family} family`].filter(Boolean);
+    const badges = [m.designated && "designated", base && "baseline", src.badge].filter(Boolean);
     const o = order(), i = o.indexOf(id);
     const nav = o.length > 1 && i >= 0 ? h("span", { class: "ms-nav" },
       h("button", { type: "button", class: "c-pill sm icon", "aria-label": "Previous model", html: icon.left, onclick: () => step(-1) }),
@@ -199,13 +214,41 @@ function build(body, ctx) {
       header();
     }, selected ? "Remove from the selection" : "Add to the selection (scored and listed)");
 
+    const removeBtn = src.isUploaded ? h("button", {
+      type: "button",
+      class: ["c-pill sm", removeArmed && "on"],
+      onclick: async () => {
+        if (!removeArmed) {
+          removeArmed = true;
+          clearTimeout(removeTimer);
+          removeTimer = setTimeout(() => { removeArmed = false; if (open?.layer && id) header(); }, 3500);
+          header();
+          return;
+        }
+        clearTimeout(removeTimer);
+        removeArmed = false;
+        const curId = id;
+        try {
+          await deleteUploadedModel(manifest.hub_id, curId);
+          open?.layer.close(false);
+          clearAllCaches();
+          toast("Model removed");
+          if (ctx.switchContext && manifest.hub_id) {
+            await ctx.switchContext({ hub: manifest.hub_id, forceReload: true });
+          }
+        } catch (err) {
+          toast(err?.message || "Could not remove model", { tone: "error" });
+        }
+      },
+    }, removeArmed ? "Delete?" : "Remove") : null;
+
     head.replaceChildren(
       h("div", { class: "ms-title-row" },
         h("i", { class: "ms-dot", style: color ? { background: color } : null, hidden: !color }),
         h("h2", { class: "ms-title" }, slideText(manifest.label(id), "ms-title-text")),
         nav),
       h("p", { class: "ms-line" }, line.join(" · "), ...badges.map((b) => h("span", { class: "ms-badge" }, b))),
-      h("div", { class: "ms-actions" }, chartBtn, focusBtn, selBtn),
+      h("div", { class: "ms-actions" }, chartBtn, focusBtn, selBtn, removeBtn),
     );
     head.classList.add("c-slide-host");
   }
@@ -261,13 +304,82 @@ function build(body, ctx) {
     const hubInfo = m.source === "hub" ? manifest.hubs?.find((x) => x.id === m.hub) : null;
     const links = [md.website_url, md.repo_url].map((u) => safeHref(u)).filter(Boolean);
     const ens = md.ensemble_of_models || md.ensemble_of_hub_models;
-    const out = [
-      methods ? block("Methods", h("p", { class: "ms-prose" }, methods)) : null,
-      block("About", dl([
+
+    let metaInput = null;
+    let metaDropBlock = null;
+    let replaceMetaBtn = null;
+    if (d.can_edit_metadata) {
+      const uploadMetaFile = async (file) => {
+        if (!file) return;
+        const curId = id;
+        try {
+          const data = await attachMetadataFile(manifest.hub_id, curId, file);
+          forgetDetails(curId);
+          clearAllCaches();
+          invalidatePickerCatalog(manifest);
+          const newMd = data.details?.metadata;
+          const curM = manifest.modelById.get(curId);
+          if (newMd && curM) {
+            if (newMd.team_abbr || newMd.team_name) curM.team = newMd.team_abbr || newMd.team_name;
+            if (newMd.team_name) curM.team_name = newMd.team_name;
+            if (newMd.model_name) curM.name = newMd.model_name;
+            if (newMd.designated_model != null) curM.designated = Boolean(newMd.designated_model);
+            curM.has_metadata = Boolean(newMd.has_metadata_file ?? true);
+          }
+          toast("Metadata saved");
+          if (id === curId && data.details) {
+            header();
+            aboutOf(data.details);
+          }
+        } catch (err) {
+          toast(err?.message || "Could not save metadata", { tone: "error" });
+        }
+      };
+
+      metaInput = h("input", {
+        type: "file",
+        accept: ".yml,.yaml,.json",
+        hidden: true,
+        onchange: () => {
+          const f = metaInput.files?.[0];
+          metaInput.value = "";
+          if (f) uploadMetaFile(f);
+        },
+      });
+
+      if (md.has_metadata_file === false) {
+        const drop = h("div", { class: "ms-meta-drop" },
+          h("span", null, "No metadata file attached — drop a .yml file here or choose one."),
+          h("button", { type: "button", class: "c-link", onclick: () => metaInput.click() }, "Choose .yml…"));
+        drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("is-drag"); });
+        drop.addEventListener("dragleave", () => drop.classList.remove("is-drag"));
+        drop.addEventListener("drop", (e) => {
+          e.preventDefault();
+          drop.classList.remove("is-drag");
+          const f = e.dataTransfer?.files?.[0];
+          if (f) uploadMetaFile(f);
+        });
+        metaDropBlock = block("Metadata", drop);
+      } else {
+        replaceMetaBtn = h("button", {
+          type: "button",
+          class: "c-link",
+          onclick: () => metaInput.click(),
+        }, "Replace .yml…");
+      }
+    }
+
+    const aboutHead = replaceMetaBtn
+      ? h("div", { class: "ms-block-head" }, h("div", { class: "sc-block-title" }, "About"), replaceMetaBtn)
+      : h("div", { class: "sc-block-title" }, "About");
+
+    const aboutBlock = h("div", { class: "ms-block" },
+      aboutHead,
+      dl([
         ["Team", md.team_name || m.team],
         ["Model", md.model_name],
         ["Family", m.family],
-        ["Designation", (md.designated_model ?? d.designated) ? "Designated (hub ensemble eligible)" : "Not designated"],
+        ["Designation", md.has_metadata_file === false ? null : ((md.designated_model ?? d.designated) ? "Designated (hub ensemble eligible)" : "Not designated")],
         ["Ensemble", ens ? "An ensemble of models" : null],
         ["Version", md.model_version],
         ["Licence", md.license],
@@ -275,7 +387,13 @@ function build(body, ctx) {
         ["Seasons", (d.active_seasons || m.seasons || []).map((x) => manifest.seasonById.get(x)?.label || x).join(", ")],
         ["Forecasting", d.first_date && d.last_date ? `${fmtDay(parseIso(d.first_date))} – ${fmtDay(parseIso(d.last_date))}` : null],
         ["Targets", (specs.targets || m.targets || []).map((t) => manifest.targetById.get(t)?.short || t).join(", ")],
-      ]), links.length ? h("p", { class: "ms-links" }, links.map((u) => h("a", { class: "c-link", href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace(/^https?:\/\//, "").replace(/\/$/, "")))) : null),
+      ]),
+      links.length ? h("p", { class: "ms-links" }, links.map((u) => h("a", { class: "c-link", href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace(/^https?:\/\//, "").replace(/\/$/, "")))) : null);
+
+    const out = [
+      methods ? block("Methods", h("p", { class: "ms-prose" }, methods)) : null,
+      metaDropBlock,
+      aboutBlock,
       people.length ? block(`People · ${people.length}`, h("ul", { class: "ms-people" }, people.map((p) => h("li", null, p)))) : null,
       block("Data", dl([
         ["Forecasts", d.forecasts_count != null ? `${d.forecasts_count.toLocaleString()} rounds` : null],
@@ -287,7 +405,9 @@ function build(body, ctx) {
         ["Path", d.source === "repo" ? `model-output/${id}/` : d.source === "local" ? `local-output/${id}/` : null],
         ["Hub", hubInfo ? hubInfo.label : null],
       ])),
+      d.upload_warnings?.length ? block("Upload notes", h("ul", { class: "ms-people" }, d.upload_warnings.map((w) => h("li", null, w)))) : null,
       ensembleBlock(d, m),
+      metaInput,
     ].filter(Boolean);
     about.replaceChildren(...out);
   }
@@ -304,7 +424,7 @@ function build(body, ctx) {
 
   // the sheet follows the selection and chart while open (the header's buttons)
   const off = store.on((s, prev, changed) => { if (id && (changed.has("sel") || changed.has("focus"))) header(); });
-  const obs = new MutationObserver(() => { if (!body.isConnected) { off(); obs.disconnect(); } });
+  const obs = new MutationObserver(() => { if (!body.isConnected) { off(); obs.disconnect(); clearTimeout(removeTimer); } });
   obs.observe(document.body, { childList: true });
   return show;
 }

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from datetime import timedelta
+import hashlib
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ import polars as pl
 
 from viz.core.baselines import build_manifest_baselines
 from viz.core.calendar import parse_iso_date
+from viz.core.overlay import current_overlay
 
 logger = logging.getLogger("viz.next")
 
@@ -140,7 +142,7 @@ class NextData:
             self._meta_cache.clear()
             self._meta_stamp = None
 
-    def _stamp(self) -> Tuple:
+    def _base_stamp(self) -> Tuple:
         """Changes whenever forecasts, truth, or hub round schedules change on disk."""
         cache = self.loader.cache_mgr
         parts: List[Any] = [self.loader._compute_models_mtime()]
@@ -161,6 +163,18 @@ class NextData:
             parts.append(None)
         return tuple(parts)
 
+    def _stamp(self) -> Tuple:
+        """Disk stamp plus the active visitor's synthetic ensemble and uploaded-model signatures."""
+        parts = list(self._base_stamp())
+        if hasattr(self.loader, "ensemble_mgr"):
+            ens_sig = self.loader.ensemble_mgr.owner_signature()
+            if ens_sig[2]:
+                parts.append(ens_sig)
+        overlay = current_overlay()
+        if overlay.has_models:
+            parts.append(("um", overlay.signature()))
+        return tuple(parts)
+
     def _resolve_dims(self, target: str, requested_dims: Optional[Dict[str, str]]) -> Dict[str, str]:
         """Resolve requested + default extra task-ID dimension filters for a target."""
         dim_defs = self.config.get_extra_task_ids(target)
@@ -178,10 +192,13 @@ class NextData:
 
     # ------------------------------------------------------------------ manifest
     def _model_meta(self, model_id: str, info: Dict[str, Any]) -> Dict[str, Any]:
-        with self._lock:
-            cached = self._meta_cache.get(model_id)
-        if cached is not None:
-            return cached
+        is_syn = bool(info.get("is_synthetic"))
+        is_up = bool(info.get("is_uploaded"))
+        if not is_syn and not is_up:
+            with self._lock:
+                cached = self._meta_cache.get(model_id)
+            if cached is not None:
+                return cached
         raw = info.get("raw_name", model_id)
         hub_key = self.loader.cache_mgr.hub_key(raw)
         merged_key = self.loader.cache_mgr.merged_key(raw) if hub_key is None else None
@@ -190,7 +207,7 @@ class NextData:
         if not abbr:
             team, abbr = "", bare
         meta: Dict[str, Any] = {}
-        if not info.get("is_synthetic"):
+        if not is_syn:
             try:
                 meta = self.loader.get_model_metadata(model_id) or {}
             except Exception as exc:
@@ -204,6 +221,7 @@ class NextData:
             "has_metadata": has_file,
             "inputs": _inputs_of(meta.get("data_inputs")) if has_file else [],
             "ensemble": _truthy(meta.get("ensemble_of_models")) if has_file else False,
+            "hub_ensemble": _truthy(meta.get("ensemble_of_hub_models")) if has_file else False,
             "baseline": _truthy(meta.get("baseline_model")) if has_file else False,
             "name": (
                 str(meta.get("model_name")).strip()
@@ -214,9 +232,12 @@ class NextData:
                 else None
             ),
         }
-        if info.get("is_synthetic"):
+        if is_syn:
             out["abbr"] = str(info.get("name") or model_id)
             out["team"] = ""
+            return out
+        if is_up:
+            return out
         with self._lock:
             self._meta_cache[model_id] = out
         return out
@@ -290,8 +311,10 @@ class NextData:
         }
 
         model_list = []
+        hub_ens_by_id: Dict[str, bool] = {}
         for mid, info in models.items():
             meta = self._model_meta(mid, info)
+            hub_ens_by_id[mid] = bool(meta.get("hub_ensemble"))
             fam = family_name.get((info.get("family") or "").lower(), "")
             hub_key = loader.cache_mgr.hub_key(info.get("raw_name", mid)) if info.get("source") == "hub" else None
             model_list.append({
@@ -301,6 +324,7 @@ class NextData:
                 "team_name": meta["team_name"],
                 "family": fam,
                 "source": info.get("source") or ("local" if info.get("is_local") else "repo"),
+                "is_uploaded": bool(info.get("is_uploaded", False)),
                 "hub": hub_key[0] if hub_key else None,
                 "designated": meta["designated"],
                 "has_metadata": meta["has_metadata"],
@@ -373,11 +397,13 @@ class NextData:
             except Exception as exc:
                 logger.debug("hub list: %s", exc)
 
-        repo_ids = [m for m, v in models.items() if v.get("source") != "hub"]
+        repo_ids = [m for m, v in models.items() if v.get("source") not in ("hub", "synthetic", "uploaded")]
         meta_by_id = {
             m["id"]: {
                 "baseline_model": m["kind"] == "baseline",
                 "ensemble": m["kind"] == "ensemble",
+                "ensemble_of_hub_models": hub_ens_by_id.get(m["id"], False),
+                "designated": bool(m.get("designated")),
             }
             for m in model_list
         }
@@ -409,14 +435,18 @@ class NextData:
             "default_target": config.get_default_target(),
             "baseline": default_baseline,
             "baselines": baselines_info,
-            "recommended": config.get_recommended_models(repo_ids or list(models.keys()), model_meta=meta_by_id),
+            "recommended": config.get_recommended_models(
+                repo_ids or list(models.keys()),
+                model_meta=meta_by_id,
+                baseline=default_baseline,
+            ),
             "locations": locations,
             "seasons": seasons,
             "models": model_list,
             "hubs": hubs,
             "latest": {"date": loader.get_latest_reference_date(), "season": loader.get_latest_season()},
             "truth": loader.get_truth_info(),
-            "stamp": "|".join(str(x) for x in self._stamp()),
+            "stamp": hashlib.sha256(repr(self._stamp()).encode("utf-8")).hexdigest()[:16],
         }
         if self.hub_meta.get("description"):
             out["hub_description"] = self.hub_meta["description"]
@@ -429,7 +459,7 @@ class NextData:
     # ------------------------------------------------------------------ observed data
     def _observed(self, target: str) -> Dict[str, Tuple[List[str], List[float]]]:
         """Weekly observed values per location (newest vintage)."""
-        stamp = self._stamp()[1:]
+        stamp = self._base_stamp()[1:]
         with self._lock:
             hit = self._truth_cache.get(target)
         if hit is not None and hit[0] == stamp:
@@ -446,7 +476,7 @@ class NextData:
 
     def valid_locations_for_target(self, target: str) -> set[str]:
         """Return hub location IDs actually valid/covered for `target`."""
-        stamp = self._stamp()
+        stamp = self._base_stamp()
         with self._lock:
             cached = self._vlocs_cache.get(target)
             if cached is not None and cached[0] == stamp:
@@ -474,7 +504,7 @@ class NextData:
                 except Exception:
                     obs_locs = set()
             if not obs_locs:
-                models = self.loader.scan_models()
+                models = self.loader.scan_models(include_overlays=False)
                 loc_queries: List[pl.LazyFrame] = []
                 for mid, info in models.items():
                     if info.get("targets") and target not in info["targets"]:
@@ -509,7 +539,7 @@ class NextData:
         if obs_locs:
             valid = (obs_locs & task_locs) if task_locs else obs_locs
         else:
-            models = self.loader.scan_models()
+            models = self.loader.scan_models(include_overlays=False)
             has_fc = any(
                 (info.get("dates") and (not info.get("targets") or target in info["targets"]))
                 for info in models.values()
@@ -589,7 +619,10 @@ class NextData:
         """
         ver = 1 if int(version) == 1 else 2
         resolved_dims = self._resolve_dims(target, dims)
-        key = (target, season, str(location), _dims_cache_key(resolved_dims), ver)
+        ens_sig = self.loader.ensemble_mgr.owner_signature() if hasattr(self.loader, "ensemble_mgr") else ("", 0, ())
+        overlay = current_overlay()
+        um_sig = overlay.signature() if overlay.has_models else (None, ())
+        key = (target, season, str(location), _dims_cache_key(resolved_dims), ver, ens_sig, um_sig)
         stamp = self._stamp()
         cache_key = (key, stamp)
         while True:
@@ -819,7 +852,9 @@ class NextData:
         candidate_ids = [m for m in (models or list(all_models.keys())) if m in all_models]
         cap = max(1, int(max_samples))
         stamp = self._stamp()
-        tkey = (target, eff_season, str(location), round_date, tuple(sorted(candidate_ids)), _dims_cache_key(resolved_dims), cap)
+        overlay = current_overlay()
+        um_sig = overlay.signature() if overlay.has_models else (None, ())
+        tkey = (target, eff_season, str(location), round_date, tuple(sorted(candidate_ids)), _dims_cache_key(resolved_dims), cap, um_sig)
         with self._lock:
             hit = self._traj_cache.get(tkey)
             if hit is not None and hit[0] == stamp:

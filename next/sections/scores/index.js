@@ -202,7 +202,11 @@ export function mount(el, ctx) {
   );
   const isDrawn = (st, id) => (id === chartBase(st) ? st.sel.baseline : isCharted(st.sel, id));
   const dotOf = (st, id) => (!isDrawn(st, id) ? null : id === chartBase(st) ? seriesColor("baseline") : seriesColor(slotOf(st.sel, id)));
-  const sourceOf = (id) => { const m = manifest.modelById.get(id); return !m ? "repo" : m.source === "hub" ? `hub:${m.hub}` : m.source; };
+  const sourceOf = (id) => {
+    if (manifest.describeSource) return manifest.describeSource(id).key;
+    const m = manifest.modelById.get(id);
+    return !m ? "repo" : m.source === "hub" ? `hub:${m.hub}` : m.source;
+  };
 
   /* light a hovered row's model on the chart: FanChart's hoverModel when it has one, else its keyed label */
   function previewChart(id) {

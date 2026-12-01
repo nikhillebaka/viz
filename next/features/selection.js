@@ -23,7 +23,7 @@ const freeze = (s) => Object.freeze({
   selected: Object.freeze([...s.selected]),
   charted: Object.freeze(s.charted.map((c) => Object.freeze({ id: c.id, slot: c.slot, seq: c.seq }))),
   showAll: !!s.showAll,
-  baseline: s.baseline !== false,
+  baseline: !!s.baseline,
   taken: Object.freeze([...s.taken]),
 });
 const freeSlot = (charted) => { const used = new Set(charted.map((c) => c.slot)); for (let s = 0; s < COLORS; s++) if (!used.has(s)) return s; return 0; };
@@ -41,7 +41,7 @@ export const isCharted = (sel, id) => sel.charted.some((c) => c.id === id);
  * @param {{ selected?: string[], showAll?: boolean, baseline?: boolean }} [o]
  * @returns {object} a frozen selection
  */
-export function create({ selected = [], showAll = false, baseline = true } = {}) {
+export function create({ selected = [], showAll = false, baseline = false } = {}) {
   let s = freeze({ selected: [], charted: [], showAll, baseline, taken: [] });
   for (const id of selected) s = select(s, id);
   return s;
@@ -56,7 +56,7 @@ export function create({ selected = [], showAll = false, baseline = true } = {})
  * @param {{ selected?: string[], charted?: (string | null)[], showAll?: boolean, baseline?: boolean, taken?: string[] }} o
  * @returns {object} a frozen selection
  */
-export function fromLists({ selected = [], charted = [], showAll = false, baseline = true, taken } = {}) {
+export function fromLists({ selected = [], charted = [], showAll = false, baseline = false, taken } = {}) {
   const sel = [...new Set(selected)], ch = [];
   charted.slice(0, COLORS).forEach((id, slot) => {
     if (id == null || id === "" || ch.length >= MAX || ch.some((c) => c.id === id)) return;

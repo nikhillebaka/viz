@@ -13,6 +13,21 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+MAX_YAML_DEPTH = 32
+MAX_METADATA_FILE_BYTES = 64 * 1024
+
+
+class MetadataTooLargeError(ValueError):
+    """Raised when a metadata YAML file exceeds the maximum allowed byte size."""
+
+
+class MetadataValidationError(ValueError):
+    """Raised when metadata content is non-text or malformed."""
+
+
+class _YamlDepthError(MetadataValidationError):
+    """Internal sentinel so flow-scalar fallback does not mask depth violations."""
+
 _YAML_QUOTED_KEY_RE = re.compile(
     r'^(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\')[ \t]*:(?:[ \t]+(.*))?$'
 )
@@ -251,15 +266,15 @@ def parse_yaml_flow(text: str) -> Any:
             return None, pos
         return parse_yaml_scalar(token), pos
 
-    def parse_val(pos: int, stop_chars: str) -> Tuple[Any, int]:
+    def parse_val(pos: int, stop_chars: str, depth: int) -> Tuple[Any, int]:
         pos = skip_ws_and_comments(pos)
         if pos >= n or src[pos] in stop_chars:
             return None, pos
         ch = src[pos]
         if ch == "{":
-            return parse_obj(pos)
+            return parse_obj(pos, depth + 1)
         if ch == "[":
-            return parse_arr(pos)
+            return parse_arr(pos, depth + 1)
         if ch in ('"', "'"):
             s_val, next_pos = read_quoted(pos)
             next_ws = skip_ws_and_comments(next_pos)
@@ -269,7 +284,9 @@ def parse_yaml_flow(text: str) -> Any:
             return s_val, next_pos
         return read_plain(pos, stop_chars)
 
-    def parse_arr(pos: int) -> Tuple[List[Any], int]:
+    def parse_arr(pos: int, depth: int = 1) -> Tuple[List[Any], int]:
+        if depth > MAX_YAML_DEPTH:
+            raise _YamlDepthError(f"YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}")
         assert src[pos] == "["
         pos += 1
         items: List[Any] = []
@@ -279,7 +296,7 @@ def parse_yaml_flow(text: str) -> Any:
                 raise ValueError("Unterminated flow sequence")
             if src[pos] == "]":
                 return items, pos + 1
-            val, pos = parse_val(pos, ",]")
+            val, pos = parse_val(pos, ",]", depth)
             items.append(val)
             pos = skip_ws_and_comments(pos)
             if pos < n and src[pos] == ",":
@@ -305,7 +322,9 @@ def parse_yaml_flow(text: str) -> Any:
             raise ValueError(f"Empty key at position {start}")
         return raw_k, pos
 
-    def parse_obj(pos: int) -> Tuple[Dict[str, Any], int]:
+    def parse_obj(pos: int, depth: int = 1) -> Tuple[Dict[str, Any], int]:
+        if depth > MAX_YAML_DEPTH:
+            raise _YamlDepthError(f"YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}")
         assert src[pos] == "{"
         pos += 1
         obj: Dict[str, Any] = {}
@@ -320,7 +339,7 @@ def parse_yaml_flow(text: str) -> Any:
             if pos >= n or src[pos] != ":":
                 raise ValueError(f"Expected ':' after key {k!r}")
             pos += 1
-            val, pos = parse_val(pos, ",}")
+            val, pos = parse_val(pos, ",}", depth)
             obj[k] = val
             pos = skip_ws_and_comments(pos)
             if pos < n and src[pos] == ",":
@@ -333,13 +352,15 @@ def parse_yaml_flow(text: str) -> Any:
 
     try:
         if src.startswith("{"):
-            val, end = parse_obj(0)
+            val, end = parse_obj(0, 1)
             if skip_ws_and_comments(end) == n:
                 return val
         elif src.startswith("["):
-            val, end = parse_arr(0)
+            val, end = parse_arr(0, 1)
             if skip_ws_and_comments(end) == n:
                 return val
+    except _YamlDepthError:
+        raise
     except ValueError:
         pass
 
@@ -549,7 +570,9 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
         joined = " ".join(p for p in parts if p != "")
         return parse_yaml_scalar(joined), idx
 
-    def parse_value_after_key(rest: str, idx: int, key_indent: int) -> Tuple[Any, int]:
+    def parse_value_after_key(rest: str, idx: int, key_indent: int, depth: int = 0) -> Tuple[Any, int]:
+        if depth > MAX_YAML_DEPTH:
+            raise _YamlDepthError(f"YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}")
         raw_rest = rest.strip()
         if raw_rest.startswith("[") or raw_rest.startswith("{"):
             return consume_flow(raw_rest, idx)
@@ -577,12 +600,12 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
 
             if next_s.startswith("- ") or next_s == "-":
                 if next_ind >= key_indent:
-                    return parse_block_list(j, next_ind)
+                    return parse_block_list(j, next_ind, depth + 1)
                 return None, j
 
             if next_ind > key_indent:
                 if match_yaml_key_val(next_s) is not None:
-                    return parse_block_map(j, next_ind)
+                    return parse_block_map(j, next_ind, depth + 1)
                 q_next, _ = _advance_quote_state(next_s, None, False)
                 sv_clean = next_s if q_next is not None else strip_yaml_inline_comment(next_s)
                 return consume_scalar_lines(sv_clean, j + 1, key_indent)
@@ -591,7 +614,9 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
 
         return consume_scalar_lines(val, idx, key_indent, opened_inline=True)
 
-    def parse_block_list(idx: int, list_indent: int) -> Tuple[List[Any], int]:
+    def parse_block_list(idx: int, list_indent: int, depth: int = 0) -> Tuple[List[Any], int]:
+        if depth > MAX_YAML_DEPTH:
+            raise _YamlDepthError(f"YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}")
         items: List[Any] = []
         while idx < n:
             nl = raw_lines[idx]
@@ -623,7 +648,7 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
                     if kind > list_indent and match_yaml_key_val(ks) is not None:
                         item_is_dict = True
                     elif kind > list_indent and (ks.startswith("- ") or ks == "-"):
-                        sub_list, idx = parse_block_list(k, kind)
+                        sub_list, idx = parse_block_list(k, kind, depth + 1)
                         items.append(sub_list)
                         continue
                     elif kind > list_indent:
@@ -645,7 +670,7 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
                 obj: Dict[str, Any] = {}
                 if sub_kv is not None:
                     sk, sv = sub_kv
-                    obj[sk], idx = parse_value_after_key(sv, idx, dash_content_indent)
+                    obj[sk], idx = parse_value_after_key(sv, idx, dash_content_indent, depth + 1)
                 while idx < n:
                     sl = raw_lines[idx]
                     sl_strip = sl.strip()
@@ -660,7 +685,7 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
                     if skv is not None:
                         sk, sv = skv
                         idx += 1
-                        obj[sk], idx = parse_value_after_key(sv, idx, sind)
+                        obj[sk], idx = parse_value_after_key(sv, idx, sind, depth + 1)
                     else:
                         idx += 1
                 items.append(obj)
@@ -675,7 +700,9 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
                     items.append(v_item)
         return items, idx
 
-    def parse_block_map(idx: int, map_indent: int) -> Tuple[Dict[str, Any], int]:
+    def parse_block_map(idx: int, map_indent: int, depth: int = 0) -> Tuple[Dict[str, Any], int]:
+        if depth > MAX_YAML_DEPTH:
+            raise _YamlDepthError(f"YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}")
         out: Dict[str, Any] = {}
         while idx < n:
             line = raw_lines[idx]
@@ -699,7 +726,7 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
                 continue
             key, rest = kv
             idx += 1
-            out[key], idx = parse_value_after_key(rest, idx, map_indent)
+            out[key], idx = parse_value_after_key(rest, idx, map_indent, depth + 1)
         return out, idx
 
     # Infer minimum key indent at top level cleanly (matching legacy indent tolerance)
@@ -713,5 +740,32 @@ def parse_yaml_mapping(text: str) -> Dict[str, Any]:
         and match_yaml_key_val(l.lstrip()) is not None
     ]
     top_indent = min(key_indents) if key_indents else 0
-    result, _ = parse_block_map(first_sig, top_indent)
+    result, _ = parse_block_map(first_sig, top_indent, 0)
     return result
+
+
+def validate_metadata_yaml_text(raw_text: Any, *, max_bytes: int = MAX_METADATA_FILE_BYTES) -> Dict[str, Any]:
+    """
+    Validate user-supplied YAML/JSON metadata text for size, control-byte safety, depth, and mapping shape.
+    Raises `MetadataTooLargeError` (oversized) or `MetadataValidationError` (invalid content/syntax).
+    """
+    if not isinstance(raw_text, str):
+        raise MetadataValidationError("Metadata content must be UTF-8 text.")
+    encoded = raw_text.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        raise MetadataTooLargeError(f"Metadata file exceeds {max_bytes // 1024} KB limit.")
+    if "\x00" in raw_text:
+        raise MetadataValidationError("Metadata file appears to contain binary NUL bytes.")
+    for ch in raw_text:
+        code = ord(ch)
+        if code < 32 and ch not in ("\n", "\r", "\t"):
+            raise MetadataValidationError("Metadata file contains invalid control characters.")
+    try:
+        parsed = parse_yaml_mapping(raw_text)
+    except Exception as exc:
+        raise MetadataValidationError(f"Could not parse metadata YAML: {exc}") from exc
+    if not isinstance(parsed, dict) or not any(isinstance(k, str) and k.strip() for k in parsed.keys()):
+        raise MetadataValidationError(
+            "Metadata file must be a valid YAML key-value mapping (e.g. team_abbr, model_abbr)."
+        )
+    return parsed
