@@ -48,12 +48,14 @@ class WebSyncScheduler:
         self._current_hub: Optional[str] = None
         self._last_run_at: Optional[float] = None
         self._last_sync_at: float = 0.0
+        self._last_truth_sync_at: float = 0.0
         self._last_briefing_at: float = 0.0
         self._last_surv_at: float = 0.0
         self._next_run_at: Optional[float] = None
         self._hub_errors: Dict[str, str] = {}
         # hub_id -> (consecutive failures, time of last failure); drives exponential retry backoff
         self._hub_failures: Dict[str, Tuple[int, float]] = {}
+        self._backfill_pending = False
 
     def target_specs(self) -> List[Any]:
         """Return ordered HubSpec objects managed by web auto-sync."""
@@ -99,10 +101,15 @@ class WebSyncScheduler:
                 wait_sec = rem
         return wait_sec
 
+    def _truth_interval_seconds(self) -> float:
+        mins = float(getattr(self.cfg, "truth_sync_interval_minutes", 5.0) or 0.0)
+        return 0.0 if mins <= 0.0 else max(120.0, mins * 60.0)
+
     def _loop(self) -> None:
-        sync_sec = max(900.0, float(self.cfg.sync_interval_hours) * 3600.0)
+        sync_sec = max(180.0, float(self.cfg.sync_interval_hours) * 3600.0)
         brief_sec = max(900.0, float(self.cfg.briefing_refresh_hours) * 3600.0)
-        tick_sec = min(sync_sec, brief_sec)
+        truth_sec = self._truth_interval_seconds()
+        tick_sec = min(sync_sec, brief_sec, truth_sec) if truth_sec > 0.0 else min(sync_sec, brief_sec)
         # Short initial delay lets HTTP server bind & respond to /healthz immediately
         if self._stop_event.wait(2.0):
             return
@@ -111,7 +118,9 @@ class WebSyncScheduler:
                 self.run_once()
             except Exception as exc:
                 logger.exception("Web auto-sync cycle failed: %s", exc)
-            wait_sec = self._next_sleep_seconds(tick_sec, sync_sec)
+            with self._lock:
+                backfill_pending = self._backfill_pending
+            wait_sec = 5.0 if backfill_pending else self._next_sleep_seconds(tick_sec, sync_sec)
             with self._lock:
                 self._next_run_at = time.time() + wait_sec
             if self._stop_event.wait(wait_sec):
@@ -156,12 +165,29 @@ class WebSyncScheduler:
         except Exception as exc:
             logger.warning("Web auto-sync briefing feed refresh failed: %s", exc)
 
+    def _season_policy(self) -> Tuple[str, Optional[List[str]]]:
+        """Interpret VIZ_SYNC_SEASONS into ('all', None), ('latest', None), or ('explicit', seasons)."""
+        raw = getattr(self.cfg, "sync_seasons", None)
+        if not raw:
+            return ("all", None)
+        cleaned = [str(s).strip() for s in raw if str(s).strip()]
+        if not cleaned:
+            return ("all", None)
+        if len(cleaned) == 1:
+            tok = cleaned[0].lower()
+            if tok == "all":
+                return ("all", None)
+            if tok in ("latest", "current"):
+                return ("latest", None)
+        return ("explicit", cleaned)
+
     def run_once(self) -> None:
         """Run one incremental check + sync pass over due target hubs and briefing feeds."""
         with self._lock:
             if self._running:
                 return
             self._running = True
+            backfill_due = getattr(self, "_backfill_pending", False)
 
         try:
             if not self._stop_event.is_set():
@@ -169,7 +195,7 @@ class WebSyncScheduler:
             if not self._stop_event.is_set():
                 self._refresh_surveillance_if_needed()
 
-            sync_sec = max(900.0, float(self.cfg.sync_interval_hours) * 3600.0)
+            sync_sec = max(180.0, float(self.cfg.sync_interval_hours) * 3600.0)
             now = time.time()
             rmgr = self.mgr.shared_remote_mgr
             specs = self.target_specs()
@@ -180,8 +206,19 @@ class WebSyncScheduler:
                 s for s in specs
                 if not self.mgr.remote_store.has_data(s.id) and not self._in_backoff(s.id, now, sync_sec)
             ]
-            if full_pass_due or unsynced_ready:
-                todo = specs if full_pass_due else unsynced_ready
+            policy, _ = self._season_policy()
+            if full_pass_due or unsynced_ready or backfill_due:
+                if backfill_due and not unsynced_ready:
+                    with self._lock:
+                        self._backfill_pending = False
+                if full_pass_due:
+                    todo = specs
+                elif backfill_due and not unsynced_ready:
+                    todo = [s for s in specs if not self._in_backoff(s.id, now, sync_sec)]
+                else:
+                    todo = unsynced_ready
+                cold_only = (policy == "all") and (len(unsynced_ready) > 1) and not (backfill_due and not unsynced_ready)
+                any_backfill = False
                 for spec in todo:
                     if self._stop_event.is_set():
                         break
@@ -190,7 +227,8 @@ class WebSyncScheduler:
                     with self._lock:
                         self._current_hub = spec.id
                     try:
-                        self._sync_single_hub(rmgr, spec)
+                        if self._sync_single_hub(rmgr, spec, cold_latest_only=cold_only):
+                            any_backfill = True
                         with self._lock:
                             self._hub_errors.pop(spec.id, None)
                             self._hub_failures.pop(spec.id, None)
@@ -203,12 +241,48 @@ class WebSyncScheduler:
                     finally:
                         with self._lock:
                             self._current_hub = None
+                if any_backfill:
+                    with self._lock:
+                        self._backfill_pending = True
                 if full_pass_due:
-                    self._last_sync_at = time.time()
+                    now_done = time.time()
+                    self._last_sync_at = now_done
+                    self._last_truth_sync_at = now_done
+            if not full_pass_due and not self._stop_event.is_set():
+                self._refresh_truth_if_due(rmgr, specs, now=now, sync_sec=sync_sec)
         finally:
             with self._lock:
                 self._running = False
                 self._last_run_at = time.time()
+
+    def _refresh_truth_if_due(self, rmgr: Any, specs: List[Any], *, now: float, sync_sec: float) -> None:
+        """Poll `target-data/` across synced hubs at `truth_sync_interval_minutes` and re-warm scores on change."""
+        truth_sec = self._truth_interval_seconds()
+        if truth_sec <= 0.0 or (now - self._last_truth_sync_at) < truth_sec:
+            return
+        if not hasattr(rmgr, "sync_truth_only") or rmgr.is_busy():
+            return
+        for spec in specs:
+            if self._stop_event.is_set() or rmgr.is_busy():
+                break
+            if not self.mgr.remote_store.has_data(spec.id) or self._in_backoff(spec.id, now, sync_sec):
+                continue
+            with self._lock:
+                self._current_hub = spec.id
+            try:
+                if rmgr.sync_truth_only(spec.id, cancel_event=self._stop_event):
+                    ctx = self.mgr.get_context(f"{REMOTE_HUB_PREFIX}{spec.id}")
+                    if ctx is not None:
+                        ctx.loader.cache_mgr.get_oracle_parquet()
+                        ctx.loader.cache_mgr.get_admissions_parquet()
+                        ctx.loader.cache_mgr.get_as_of_admissions_parquet()
+                        ctx.warmup_scores()
+            except Exception as exc:
+                logger.warning("Fast truth sync failed for hub %s: %s", spec.id, exc)
+            finally:
+                with self._lock:
+                    self._current_hub = None
+        self._last_truth_sync_at = time.time()
 
     def _in_backoff(self, hub_id: str, now: float, cap_sec: float) -> bool:
         """True while a repeatedly failing hub is inside its retry delay (15 min doubling, capped)."""
@@ -219,44 +293,75 @@ class WebSyncScheduler:
         delay = min(cap_sec, 900.0 * (2 ** min(n - 1, 8)))
         return (now - last) < delay
 
-    def _sync_single_hub(self, rmgr: Any, spec: Any) -> None:
+    def _sync_single_hub(self, rmgr: Any, spec: Any, *, cold_latest_only: bool = False) -> bool:
         hub_id = spec.id
         has_data = self.mgr.remote_store.has_data(hub_id)
-        seasons: Optional[List[str]] = list(self.cfg.sync_seasons) if self.cfg.sync_seasons else None
+        policy, explicit_seasons = self._season_policy()
+        seasons: Optional[List[str]] = None
+        needs_backfill = False
 
-        should_sync = not has_data
         if has_data:
             chk = rmgr.check(hub_id)
             p = chk.get("pending") or {}
+            avail = sorted(str(s["season"]) for s in (chk.get("seasons") or []) if s.get("season"))
             rollover = list(p.get("new_seasons") or [])
-            if (p.get("new", 0) + p.get("changed", 0) + p.get("removed", 0)) > 0 or p.get("truth_changed") or rollover:
-                should_sync = True
-                if seasons is None and rollover:
-                    man_seasons = list(self.mgr.remote_store.load_manifest(hub_id).get("seasons") or [])
-                    seasons = sorted(set(man_seasons) | {max(rollover)})
-            elif seasons:
-                man_seasons = set(self.mgr.remote_store.load_manifest(hub_id).get("seasons") or [])
-                if any(s not in man_seasons for s in seasons):
-                    should_sync = True
+            man_seasons = set(self.mgr.remote_store.load_manifest(hub_id).get("seasons") or [])
 
-        if not should_sync:
-            return
+            if policy == "all":
+                missing = [s for s in avail if s not in man_seasons]
+                target_seasons = sorted(man_seasons | set(avail) | set(rollover))
+            elif policy == "explicit":
+                target_set = set(explicit_seasons or [])
+                missing = [s for s in sorted(target_set) if s not in man_seasons]
+                target_seasons = sorted(man_seasons | target_set)
+            else:
+                missing = []
+                target_seasons = sorted(man_seasons | {max(rollover)}) if rollover else None
 
-        if seasons is None and not has_data:
+            should_sync = (
+                (p.get("new", 0) + p.get("changed", 0) + p.get("removed", 0)) > 0
+                or bool(p.get("truth_changed"))
+                or bool(rollover)
+                or bool(missing)
+            )
+            if not should_sync:
+                return False
+            if missing or rollover:
+                seasons = target_seasons or None
+            elif policy == "explicit" and explicit_seasons:
+                seasons = list(explicit_seasons)
+        else:
+            avail = []
             try:
                 chk = rmgr.check(hub_id)
                 avail = sorted(str(s["season"]) for s in (chk.get("seasons") or []) if s.get("season"))
+            except Exception:
+                avail = []
+
+            if policy == "explicit":
+                seasons = list(explicit_seasons or []) or None
+            elif policy == "latest":
                 if avail:
                     seasons = [avail[-1]]
                 else:
-                    cal = rmgr._hub_calendar(hub_id)
-                    seasons = [current_season(calendar=cal)]
-            except Exception:
-                try:
-                    cal = rmgr._hub_calendar(hub_id)
-                    seasons = [current_season(calendar=cal)]
-                except Exception:
-                    seasons = None
+                    try:
+                        cal = rmgr._hub_calendar(hub_id)
+                        seasons = [current_season(calendar=cal)]
+                    except Exception:
+                        seasons = None
+            else:
+                if avail:
+                    if cold_latest_only and len(avail) > 1:
+                        seasons = [avail[-1]]
+                        needs_backfill = True
+                    else:
+                        seasons = avail
+                else:
+                    try:
+                        cal = rmgr._hub_calendar(hub_id)
+                        seasons = [current_season(calendar=cal)]
+                    except Exception:
+                        seasons = None
 
         rmgr.start_sync(hub_id, seasons=seasons)
         # Wait synchronously inside this scheduler worker so hubs sync sequentially without starving upstream APIs
@@ -271,11 +376,13 @@ class WebSyncScheduler:
 
         if self._stop_event.is_set():
             rmgr.cancel(hub_id)
-            return
+            return False
 
         ctx = self.mgr.get_context(f"{REMOTE_HUB_PREFIX}{hub_id}")
         if ctx is not None:
             ctx.loader.cache_mgr.warmup_cache()
+            ctx.warmup_scores()
+        return needs_backfill
 
     def get_telemetry(self) -> Dict[str, Any]:
         """Return read-only sync status & hub freshness telemetry for `/api/web/status`."""
@@ -305,6 +412,7 @@ class WebSyncScheduler:
                 "models": int(st.get("models") or 0),
                 "files": int(st.get("files") or 0),
                 "bytes": int(st.get("bytes") or 0),
+                "seasons": list(st.get("seasons") or []),
                 "last_sync": st.get("last_sync"),
                 "latest_round": st.get("latest_round"),
                 "latest_round_models": int(st.get("latest_round_models") or 0),
@@ -315,6 +423,8 @@ class WebSyncScheduler:
         return {
             "auto_sync": bool(self.cfg.auto_sync),
             "interval_hours": self.cfg.sync_interval_hours,
+            "interval_minutes": round(self.cfg.sync_interval_hours * 60.0, 2),
+            "truth_interval_minutes": float(getattr(self.cfg, "truth_sync_interval_minutes", 5.0)),
             "running": running,
             "current_hub": cur_hub,
             "last_run": _utc_iso(last_run),

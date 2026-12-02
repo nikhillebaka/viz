@@ -303,3 +303,24 @@ test("compressSearch / expandSearch losslessly compact long queries and keep hub
   const corrupt = await expandSearch("?hub=covid&z=!!!not_valid_base64!!!&utm=1");
   assert.equal(corrupt, "?hub=covid&utm=1");
 });
+
+test("defaults falls back to top non-baseline models when a hub has no ensemble (recommended is empty)", () => {
+  const bdbv = indexManifest({
+    default_target: "wk inc confirmed cases",
+    baseline: "BDBV-baseline",
+    recommended: [],
+    targets: [{ id: "wk inc confirmed cases" }, { id: "wk R_t" }],
+    locations: [{ id: "CD", abbr: "CD", name: "DR Congo" }],
+    seasons: [{ id: "2026-2027", rounds: ["2026-12-05"] }],
+    models: [
+      { id: "BDBV-baseline", baseline: true, targets: ["wk inc confirmed cases"], last: "2026-12-05" },
+      { id: "Team-older", designated: false, targets: ["wk inc confirmed cases"], last: "2026-11-21" },
+      { id: "Team-other-target", designated: true, targets: ["wk R_t"], last: "2026-12-05" },
+      { id: "Team-desig", designated: true, targets: ["wk inc confirmed cases"], last: "2026-11-28" },
+      { id: "Team-recent", designated: false, targets: ["wk inc confirmed cases"], last: "2026-12-05" },
+      { id: "Team-third", designated: false, targets: ["wk inc confirmed cases"], last: "2026-11-28" },
+    ],
+  });
+  const d = defaults(bdbv);
+  assert.deepEqual(d.sel.selected, ["Team-desig", "Team-recent", "Team-third"]);
+});

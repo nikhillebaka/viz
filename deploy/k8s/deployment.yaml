@@ -30,8 +30,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: viz
-          # Track semantic version releases (e.g., 1.1.0) for cluster image updaters, or pin an immutable digest (@sha256:...).
-          image: ghcr.io/nikhillebaka/viz:1.1.0
+          # Track semantic version releases (e.g., 1.1.1) for cluster image updaters, or pin an immutable digest (@sha256:...).
+          image: ghcr.io/nikhillebaka/viz:1.1.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -46,8 +46,12 @@ spec:
               value: "/tmp/viz-ephem"
             - name: VIZ_AUTO_SYNC
               value: "1"
+            # Full hub forecast sync runs every 6h while lightweight truth-only checks run every 5 min (VIZ_TRUTH_SYNC_INTERVAL_MINUTES=5).
             - name: VIZ_SYNC_INTERVAL_HOURS
               value: "6"
+            # By default all available seasons sync (with missing historical seasons backfilled on startup); set "latest" to opt out.
+            # - name: VIZ_SYNC_SEASONS
+            #   value: "latest"
             - name: VIZ_EPHEM_TTL_SECONDS
               value: "1800"
             - name: VIZ_EPHEM_MAX_TOTAL_MB

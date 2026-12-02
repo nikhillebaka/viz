@@ -517,6 +517,17 @@ class TestSyncCheckRefreshAndLabels(unittest.TestCase):
             chk2 = mgr.check("flusight")["pending"]
             self.assertTrue(chk2["truth_changed"])
             self.assertEqual((chk2["new"], chk2["changed"], chk2["removed"]), (0, 0, 0))
+
+            # Sync oracle_v2, then verify a newly appearing non-oracle truth file (admissions) triggers truth_changed=True
+            mgr.start_sync("flusight", ["2026-2027"])
+            deadline = time.time() + 15
+            while time.time() < deadline and mgr.get_job("flusight")["status"] == "running":
+                time.sleep(0.05)
+            self.assertFalse(mgr.check("flusight")["pending"]["truth_changed"])
+
+            s3.put("target-data/target-hospital-admissions.csv", "location,date,value\nUS,2026-10-24,1300\n")
+            chk3 = mgr.check("flusight")["pending"]
+            self.assertTrue(chk3["truth_changed"])
         finally:
             s3.close()
 
@@ -570,6 +581,215 @@ class TestSyncCheckRefreshAndLabels(unittest.TestCase):
         rec2 = reg.add_hub(str(hub_dir), activate=True)
         self.assertEqual(rec1.id, rec2.id)
         self.assertEqual(rec2.label, "RespiCast-SyndromicIndicators")
+
+    def test_admissions_fills_newer_week_in_oracle_and_oracle_supersedes_without_duplicates(self):
+        hub = self.tmp / "flu-gap-hub"
+        (hub / "hub-config").mkdir(parents=True)
+        (hub / "auxiliary-data").mkdir(parents=True)
+        (hub / "target-data").mkdir(parents=True)
+        (hub / "model-output" / "M1").mkdir(parents=True)
+
+        pl.DataFrame({
+            "abbreviation": ["US"],
+            "location": ["US"],
+            "location_name": ["United States"],
+            "population": [330_000_000],
+        }).write_csv(hub / "auxiliary-data" / "locations.csv")
+
+        (hub / "hub-config" / "tasks.json").write_text(json.dumps({
+            "rounds": [{
+                "round_id_from_variable": True,
+                "model_tasks": [{
+                    "task_ids": {
+                        "reference_date": {"optional": ["2026-11-21", "2026-11-28"], "required": None},
+                        "target": {"required": ["wk inc flu hosp", "wk flu hosp rate change"], "optional": None},
+                        "location": {"optional": ["US"], "required": None},
+                    }
+                }],
+            }]
+        }), encoding="utf-8")
+
+        # Model M1 submits forecasts for both 2026-11-21 and 2026-11-28
+        f_rows = []
+        for d, base in (("2026-11-21", 1000.0), ("2026-11-28", 1200.0)):
+            for q in QUANTILES:
+                f_rows.append({
+                    "reference_date": d,
+                    "target": "wk inc flu hosp",
+                    "horizon": 0,
+                    "target_end_date": d,
+                    "location": "US",
+                    "output_type": "quantile",
+                    "output_type_id": q,
+                    "value": base * (0.8 + 0.4 * q),
+                })
+        pl.DataFrame(f_rows).write_csv(hub / "model-output" / "M1" / "2026-11-21-M1.csv")
+
+        # Initial oracle only has 2026-11-21 (as_of 2026-11-25) plus a PMF row
+        oracle_p = hub / "target-data" / "oracle-output.csv"
+        pl.DataFrame({
+            "as_of": ["2026-11-25", "2026-11-25"],
+            "target": ["wk inc flu hosp", "wk flu hosp rate change"],
+            "target_end_date": ["2026-11-21", "2026-11-21"],
+            "location": ["US", "US"],
+            "horizon": [0, 0],
+            "output_type": ["quantile", "pmf"],
+            "output_type_id": [None, "stable"],
+            "oracle_value": [950.0, 1.0],
+        }).write_csv(oracle_p)
+
+        # Newer admissions (as_of 2026-12-02) revises 2026-11-21 and adds 2026-11-28
+        pl.DataFrame({
+            "as_of": ["2026-12-02", "2026-12-02"],
+            "location": ["US", "US"],
+            "date": ["2026-11-21", "2026-11-28"],
+            "value": [1010.0, 1210.0],
+        }).write_csv(hub / "target-data" / "target-hospital-admissions.csv")
+
+        loader = SandboxDataLoader(hub, include_remote=False, cache_dir=self.tmp / "cache")
+        oracle_df = loader.get_oracle(as_polars=True)
+        flu_rows = oracle_df.filter((pl.col("target") == "wk inc flu hosp") & (pl.col("location") == "US")).sort("target_end_date")
+        self.assertEqual(flu_rows.get_column("target_end_date").to_list(), ["2026-11-21", "2026-11-28"])
+        self.assertEqual(flu_rows.get_column("oracle_value").to_list(), [1010.0, 1210.0])
+        pmf_rows = oracle_df.filter(pl.col("target") == "wk flu hosp rate change")
+        self.assertEqual(pmf_rows.height, 1)
+
+        engine = EvaluationEngine(hub, loader)
+        res = engine.evaluate(EvaluationParams(target="wk inc flu hosp", models=["M1"]))
+        self.assertEqual(res.rankings[0]["count"], 2)
+        self.assertEqual(res.rankings[0]["evaluated_dates_count"], 2)
+
+        # Once oracle-output updates at the same 2026-12-02 vintage, explicit oracle wins cleanly without duplicates
+        time.sleep(0.02)
+        pl.DataFrame({
+            "as_of": ["2026-12-02", "2026-12-02", "2026-12-02"],
+            "target": ["wk inc flu hosp", "wk inc flu hosp", "wk flu hosp rate change"],
+            "target_end_date": ["2026-11-21", "2026-11-28", "2026-11-28"],
+            "location": ["US", "US", "US"],
+            "horizon": [0, 0, 0],
+            "output_type": ["quantile", "quantile", "pmf"],
+            "output_type_id": [None, None, "increase"],
+            "oracle_value": [1015.0, 1225.0, 1.0],
+        }).write_csv(oracle_p)
+
+        oracle_df2 = loader.get_oracle(as_polars=True)
+        flu_rows2 = oracle_df2.filter((pl.col("target") == "wk inc flu hosp") & (pl.col("location") == "US")).sort("target_end_date")
+        self.assertEqual(flu_rows2.get_column("target_end_date").to_list(), ["2026-11-21", "2026-11-28"])
+        self.assertEqual(flu_rows2.get_column("oracle_value").to_list(), [1015.0, 1225.0])
+        res2 = engine.evaluate(EvaluationParams(target="wk inc flu hosp", models=["M1"]))
+        self.assertEqual(res2.rankings[0]["count"], 2)
+
+    def test_non_flu_hub_oracle_excludes_admissions_csv(self):
+        covid = _build_synthetic_hub(
+            self.tmp / "covid-oracle-hub",
+            name="COVID Oracle Hub",
+            target="wk inc covid hosp",
+            model_names=("COVID-baseline",),
+            truth_val=800.0,
+        )
+        pl.DataFrame({
+            "as_of": ["2026-12-02"],
+            "location": ["US"],
+            "date": ["2026-12-01"],
+            "value": [99999.0],
+        }).write_csv(covid / "target-data" / "target-hospital-admissions.csv")
+
+        loader = SandboxDataLoader(covid, include_remote=False, cache_dir=self.tmp / "covid-cache")
+        oracle_df = loader.get_oracle(as_polars=True)
+        self.assertNotIn("2026-12-01", oracle_df.get_column("target_end_date").to_list())
+
+    def test_invalidate_all_preserves_disk_prescores_when_clear_disk_false(self):
+        hub = _build_synthetic_hub(
+            self.tmp / "prescore-keep-hub",
+            name="Prescore Keep",
+            target="wk inc flu hosp",
+            model_names=("ModelA",),
+            truth_val=1000.0,
+        )
+        hm = HubManager(data_dir=self.tmp / "hm-data", mode="local", cli_hubs=[hub], include_enclosing=False)
+        ctx = hm.get_context()
+        self.assertIsNotNone(ctx)
+        warmed = ctx.warmup_scores()
+        self.assertGreaterEqual(warmed, 1)
+        scores_dir = ctx.eval_engine.prescore.scores_dir
+        pq_files = list(scores_dir.glob("*.parquet"))
+        self.assertTrue(pq_files)
+        self.assertTrue(ctx.eval_engine.prescore._mem_cache)
+
+        # Inventory refresh clears memory cache without deleting on-disk score files
+        ctx.invalidate_all(clear_disk_scores=False)
+        self.assertFalse(ctx.eval_engine.prescore._mem_cache)
+        self.assertTrue(all(p.exists() for p in pq_files))
+
+        # Explicit full invalidation deletes on-disk score files too
+        ctx.invalidate_all(clear_disk_scores=True)
+        self.assertFalse(any(p.exists() for p in pq_files))
+
+    def test_sync_truth_only_skips_model_listing_and_updates_changed_truth(self):
+        base = self.tmp / "truth-only-repo"
+        (base / "viz").mkdir(parents=True)
+        (base / "auxiliary-data").mkdir()
+        (base / "target-data").mkdir()
+        pl.DataFrame({
+            "abbreviation": ["US"], "location": ["US"], "location_name": ["US"], "population": [330_000_000],
+        }).write_csv(base / "auxiliary-data" / "locations.csv")
+
+        s3 = FakeS3()
+        try:
+            s3.put("hub-config/admin.json", json.dumps({"name": "FluSight", "timezone": "US/Eastern"}))
+            s3.put("hub-config/tasks.json", json.dumps(flu_tasks(locations=("US",))))
+            s3.put("model-output/FluSight-baseline/2026-10-10-FluSight-baseline.parquet", forecast_parquet("FluSight-baseline", "2026-10-10"))
+            oracle_v1 = (
+                '"as_of","target","target_end_date","location","horizon","output_type","output_type_id","oracle_value"\n'
+                '2026-10-14,"wk inc flu hosp",2026-10-10,"US",0,"quantile",NA,1000\n'
+            )
+            s3.put("target-data/oracle-output.csv", oracle_v1)
+
+            loader = SandboxDataLoader(base, cache_dir=self.tmp / "truth-only-cache")
+            url = s3.url
+            inv_calls = []
+            list_prefixes = []
+
+            class _SpyClient(S3Client):
+                def list(self, prefix: str, on_page=None):
+                    list_prefixes.append(prefix)
+                    return super().list(prefix, on_page=on_page)
+
+            mgr = RemoteManager(
+                loader.remote_store,
+                known_locations=lambda: set(loader.get_locations()),
+                is_non_negative=lambda t: True,
+                local_as_of_max=lambda: None,
+                on_inventory_change=lambda h, m: (inv_calls.append((h, list(m))), loader.invalidate_inventory()),
+                client_factory=lambda b, cancel_event=None: _bind_fake(_SpyClient(b, cancel_event=cancel_event, retries=0), url),
+            )
+            mgr.start_sync("flusight", ["2026-2027"])
+            deadline = time.time() + 15
+            while time.time() < deadline and mgr.get_job("flusight")["status"] == "running":
+                time.sleep(0.05)
+            self.assertEqual(mgr.get_job("flusight")["status"], "done", mgr.get_job("flusight").get("error"))
+            files_before = dict(loader.remote_store.load_manifest("flusight")["files"])
+
+            # Nothing changed: sync_truth_only returns False and never lists model-output/
+            list_prefixes.clear()
+            inv_calls.clear()
+            self.assertFalse(mgr.sync_truth_only("flusight"))
+            self.assertEqual(list_prefixes, ["target-data/"])
+            self.assertEqual(inv_calls, [])
+
+            # Upstream target-hospital-admissions.csv updates: sync_truth_only pulls it cleanly
+            s3.put("target-data/target-hospital-admissions.csv", "location,date,value\nUS,2026-10-17,1250\n")
+            list_prefixes.clear()
+            self.assertTrue(mgr.sync_truth_only("flusight"))
+            self.assertNotIn("model-output/", list_prefixes)
+            self.assertEqual(inv_calls, [("flusight", [])])
+
+            man_after = loader.remote_store.load_manifest("flusight")
+            self.assertEqual(man_after["files"], files_before)
+            self.assertEqual(man_after["truth"]["admissions"]["max_date"], "2026-10-17")
+            self.assertFalse(mgr.sync_truth_only("flusight"))
+        finally:
+            s3.close()
 
 
 def _bind_fake(client, url):

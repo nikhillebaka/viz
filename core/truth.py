@@ -61,9 +61,11 @@ _VALUE_DIFF_REL_TOL = 1e-6
 
 
 def is_flu_hosp_target(target: str) -> bool:
-    """True only for influenza hospitalization targets (never COVID/RSV/other pathogen targets)."""
+    """True only for influenza hospitalization count targets (never COVID/RSV/rate-change/peak targets)."""
     t = str(target or "").lower()
-    if any(p in t for p in ("covid", "rsv", "sars", "measles", "dengue", "mpox", "ebola")):
+    if any(p in t for p in ("covid", "rsv", "sars", "measles", "dengue", "mpox", "ebola", "rate change", "rate_change")):
+        return False
+    if t.strip().startswith("peak "):
         return False
     return "hosp" in t and ("flu" in t or "influenza" in t)
 
@@ -379,7 +381,7 @@ def _collapse_invariant_horizons(df: pl.DataFrame, varying_targets: Set[str], ex
     """Drop redundant replicated horizons per source for targets whose truth does not vary by horizon."""
     if df.is_empty() or "target" not in df.columns:
         return df
-    group_base = [c for c in ("_src_id", "_ord", "target", "target_end_date", "location", *extra_cols, "output_type", "output_type_id", "_eff_as_of") if c in df.columns]
+    group_base = [c for c in ("_src_id", "_ord", "target", "target_end_date", "location", *extra_cols, "_eff_as_of") if c in df.columns]
     const_df = df.filter(~pl.col("target").is_in(list(varying_targets))) if varying_targets else df
     vary_df = df.filter(pl.col("target").is_in(list(varying_targets))) if varying_targets else pl.DataFrame()
     if not const_df.is_empty():
@@ -597,8 +599,11 @@ def reconcile_truth_sources(
             continue
         if is_cont:
             collapsed = _collapse_invariant_horizons(part, varying_targets, extra_cols=extra_cols)
-            const_keys = [k for k in full_oracle_keys if k != "horizon" and k in collapsed.columns]
-            vary_keys = [k for k in full_oracle_keys if k in collapsed.columns]
+            # Continuous observations identify a single scalar per task regardless of output_type labels
+            # (e.g. oracle-output.csv tags `quantile` while admissions/time-series leave output_type null).
+            cont_oracle_keys = [k for k in full_oracle_keys if k not in ("output_type", "output_type_id")]
+            const_keys = [k for k in cont_oracle_keys if k != "horizon" and k in collapsed.columns]
+            vary_keys = [k for k in cont_oracle_keys if k in collapsed.columns]
             has_tgt = "target" in collapsed.columns
             sub_const = collapsed.filter(~pl.col("target").is_in(list(varying_targets))) if (has_tgt and varying_targets) else (pl.DataFrame() if varying_targets else collapsed)
             sub_vary = collapsed.filter(pl.col("target").is_in(list(varying_targets))) if (has_tgt and varying_targets) else pl.DataFrame()

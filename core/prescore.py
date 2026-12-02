@@ -66,13 +66,17 @@ class PreScoreStore:
         self._mem_lock = threading.Lock()
         self._mem_cache: Dict[str, Tuple[Any, Dict[str, Tuple[pl.DataFrame, Dict[str, Any]]]]] = {}
 
-    def invalidate(self, target: Optional[str] = None):
-        """Drop in-memory and on-disk materialized score tables."""
+    def clear_memory(self, target: Optional[str] = None) -> None:
+        """Drop in-memory materialized score tables while preserving on-disk Parquet files."""
         with self._mem_lock:
             if target is None:
                 self._mem_cache.clear()
             else:
                 self._mem_cache.pop(target, None)
+
+    def invalidate(self, target: Optional[str] = None):
+        """Drop in-memory and on-disk materialized score tables."""
+        self.clear_memory(target)
         if self.scores_dir.exists():
             if target is None:
                 for f in self.scores_dir.iterdir():

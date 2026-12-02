@@ -269,5 +269,332 @@ class TestSchedulerBackoff(unittest.TestCase):
         self.assertFalse(sched._in_backoff("h", now + 21600, 21600))
 
 
+class TestSyncConfigAndSchedulerSeasons(unittest.TestCase):
+    def test_config_sync_interval_minutes_hours_and_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            with mock.patch.dict(os.environ, {"VIZ_MODE": "web", "VIZ_SCRATCH_DIR": str(d / "scratch")}, clear=True):
+                cfg_def = WebConfig.from_env(d)
+                self.assertAlmostEqual(cfg_def.sync_interval_hours, 6.0)
+                self.assertAlmostEqual(cfg_def.truth_sync_interval_minutes, 5.0)
+
+            cfg_min = _web_cfg(d, VIZ_SYNC_INTERVAL_MINUTES="10", VIZ_SYNC_INTERVAL_HOURS="6")
+            self.assertAlmostEqual(cfg_min.sync_interval_hours, 10.0 / 60.0)
+
+            cfg_hr = _web_cfg(d, VIZ_SYNC_INTERVAL_HOURS="2")
+            self.assertAlmostEqual(cfg_hr.sync_interval_hours, 2.0)
+
+            cfg_floor = _web_cfg(d, VIZ_SYNC_INTERVAL_MINUTES="1", VIZ_TRUTH_SYNC_INTERVAL_MINUTES="0.5")
+            self.assertAlmostEqual(cfg_floor.sync_interval_hours, 3.0 / 60.0)
+            self.assertAlmostEqual(cfg_floor.truth_sync_interval_minutes, 2.0)
+
+            cfg_off = _web_cfg(d, VIZ_TRUTH_SYNC_INTERVAL_MINUTES="0")
+            self.assertEqual(cfg_off.truth_sync_interval_minutes, 0.0)
+
+            with self.assertRaises(ValueError):
+                _web_cfg(d, VIZ_SYNC_INTERVAL_HOURS="bad", VIZ_SYNC_INTERVAL_MINUTES="5")
+
+    def test_scheduler_backfills_missing_past_seasons_and_warms_scores(self):
+        class _Spec:
+            def __init__(self, hid, builtin=True):
+                self.id = hid
+                self.label = hid
+                self.short_label = hid
+                self.builtin = builtin
+                self.geography = "US"
+                self.description = ""
+                self.repo_url = ""
+
+        class _Store:
+            def __init__(self, synced, seasons_by_hub):
+                self._synced = synced
+                self._seasons = seasons_by_hub
+
+            def hub_specs(self):
+                return [_Spec("flusight")]
+
+            def has_data(self, hid):
+                return hid in self._synced
+
+            def load_manifest(self, hid):
+                return {"seasons": list(self._seasons.get(hid, []))}
+
+        class _RemoteMgr:
+            def __init__(self, store, avail):
+                self.store = store
+                self.avail = avail
+                self.sync_calls = []
+                self._busy = False
+
+            def is_busy(self):
+                return self._busy
+
+            def check(self, hid):
+                return {
+                    "hub": hid,
+                    "seasons": [{"season": s} for s in reversed(self.avail[hid])],
+                    "pending": {"new": 0, "changed": 0, "removed": 0, "truth_changed": False, "new_seasons": []},
+                }
+
+            def start_sync(self, hid, seasons=None):
+                self.sync_calls.append((hid, list(seasons or [])))
+                self.store._synced.add(hid)
+                if seasons:
+                    self.store._seasons[hid] = sorted(set(self.store._seasons.get(hid, [])) | set(seasons))
+
+            def get_job(self, hid):
+                return {"status": "done"}
+
+        class _Ctx:
+            def __init__(self):
+                self.cache_warmed = 0
+                self.scores_warmed = 0
+                parent = self
+
+                class _Cache:
+                    def warmup_cache(self):
+                        parent.cache_warmed += 1
+
+                class _Loader:
+                    cache_mgr = _Cache()
+
+                self.loader = _Loader()
+
+            def warmup_scores(self):
+                self.scores_warmed += 1
+                return 1
+
+        class _Briefings:
+            def get_status(self, **kw):
+                return {"feeds": {"f": {"cached": True, "stale": False}}}
+
+        class _Mgr:
+            def __init__(self, data_dir, rmgr, ctx):
+                self.data_dir = data_dir
+                self.remote_store = rmgr.store
+                self.shared_remote_mgr = rmgr
+                self.briefing_feeds = _Briefings()
+                self.ctx = ctx
+
+            def get_context(self, hid):
+                return self.ctx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            all_seasons = ["2023-2024", "2024-2025", "2025-2026", "2026-2027"]
+            store = _Store({"flusight"}, {"flusight": ["2026-2027"]})
+            rmgr = _RemoteMgr(store, {"flusight": all_seasons})
+            ctx = _Ctx()
+            mgr = _Mgr(d, rmgr, ctx)
+
+            # Default VIZ_SYNC_SEASONS (all): missing historical seasons backfill automatically
+            cfg = _web_cfg(d)
+            sched = WebSyncScheduler(mgr, cfg)
+            sched.run_once()
+            self.assertEqual(rmgr.sync_calls, [("flusight", all_seasons)])
+            self.assertEqual(ctx.cache_warmed, 1)
+            self.assertEqual(ctx.scores_warmed, 1)
+
+            # Opt-out VIZ_SYNC_SEASONS=latest: already-synced hub does not backfill past seasons
+            store2 = _Store({"flusight"}, {"flusight": ["2026-2027"]})
+            rmgr2 = _RemoteMgr(store2, {"flusight": all_seasons})
+            ctx2 = _Ctx()
+            cfg_latest = _web_cfg(d, VIZ_SYNC_SEASONS="latest")
+            sched2 = WebSyncScheduler(_Mgr(d, rmgr2, ctx2), cfg_latest)
+            sched2.run_once()
+            self.assertEqual(rmgr2.sync_calls, [])
+
+    def test_scheduler_cold_start_multi_hub_syncs_latest_then_backfills(self):
+        class _Spec:
+            def __init__(self, hid):
+                self.id = hid
+                self.label = hid
+                self.short_label = hid
+                self.builtin = True
+                self.geography = "US"
+                self.description = ""
+                self.repo_url = ""
+
+        class _Store:
+            def __init__(self):
+                self._synced = set()
+                self._seasons = {}
+
+            def hub_specs(self):
+                return [_Spec("flusight"), _Spec("covid19")]
+
+            def has_data(self, hid):
+                return hid in self._synced
+
+            def load_manifest(self, hid):
+                return {"seasons": list(self._seasons.get(hid, []))}
+
+        class _RemoteMgr:
+            def __init__(self, store, avail):
+                self.store = store
+                self.avail = avail
+                self.sync_calls = []
+
+            def is_busy(self):
+                return False
+
+            def check(self, hid):
+                return {
+                    "hub": hid,
+                    "seasons": [{"season": s} for s in reversed(self.avail[hid])],
+                    "pending": {"new": 0, "changed": 0, "removed": 0, "truth_changed": False, "new_seasons": []},
+                }
+
+            def start_sync(self, hid, seasons=None):
+                self.sync_calls.append((hid, list(seasons or [])))
+                self.store._synced.add(hid)
+                if seasons:
+                    self.store._seasons[hid] = sorted(set(self.store._seasons.get(hid, [])) | set(seasons))
+
+            def get_job(self, hid):
+                return {"status": "done"}
+
+        class _Briefings:
+            def get_status(self, **kw):
+                return {"feeds": {"f": {"cached": True, "stale": False}}}
+
+        class _Mgr:
+            def __init__(self, data_dir, rmgr):
+                self.data_dir = data_dir
+                self.remote_store = rmgr.store
+                self.shared_remote_mgr = rmgr
+                self.briefing_feeds = _Briefings()
+
+            def get_context(self, hid):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            avail = {
+                "flusight": ["2024-2025", "2025-2026", "2026-2027"],
+                "covid19": ["2024-2025", "2025-2026", "2026-2027"],
+            }
+            store = _Store()
+            rmgr = _RemoteMgr(store, avail)
+            sched = WebSyncScheduler(_Mgr(d, rmgr), _web_cfg(d))
+
+            # Cold start with >1 unsynced hubs: latest season first + schedules immediate backfill
+            sched.run_once()
+            self.assertEqual(rmgr.sync_calls, [("flusight", ["2026-2027"]), ("covid19", ["2026-2027"])])
+            self.assertTrue(sched._backfill_pending)
+
+            # Next pass backfills all remaining seasons
+            sched.run_once()
+            self.assertFalse(sched._backfill_pending)
+            self.assertEqual(
+                rmgr.sync_calls[2:],
+                [
+                    ("flusight", ["2024-2025", "2025-2026", "2026-2027"]),
+                    ("covid19", ["2024-2025", "2025-2026", "2026-2027"]),
+                ],
+            )
+
+    def test_scheduler_runs_truth_only_sync_between_6h_full_syncs(self):
+        class _Spec:
+            def __init__(self, hid):
+                self.id = hid
+                self.label = hid
+                self.short_label = hid
+                self.builtin = True
+                self.geography = "US"
+                self.description = ""
+                self.repo_url = ""
+
+        class _Store:
+            def hub_specs(self):
+                return [_Spec("flusight")]
+
+            def has_data(self, hid):
+                return hid == "flusight"
+
+            def load_manifest(self, hid):
+                return {"seasons": ["2025-2026", "2026-2027"]}
+
+        class _RemoteMgr:
+            def __init__(self, store):
+                self.store = store
+                self.full_syncs = 0
+                self.truth_calls = []
+
+            def is_busy(self):
+                return False
+
+            def check(self, hid):
+                return {
+                    "hub": hid,
+                    "seasons": [{"season": "2026-2027"}, {"season": "2025-2026"}],
+                    "pending": {"new": 0, "changed": 0, "removed": 0, "truth_changed": False, "new_seasons": []},
+                }
+
+            def start_sync(self, hid, seasons=None):
+                self.full_syncs += 1
+
+            def sync_truth_only(self, hid, cancel_event=None):
+                self.truth_calls.append(hid)
+                return True
+
+        class _Ctx:
+            def __init__(self):
+                self.oracle_calls = 0
+                self.adm_calls = 0
+                self.asof_calls = 0
+                self.scores_warmed = 0
+                parent = self
+
+                class _Cache:
+                    def get_oracle_parquet(self):
+                        parent.oracle_calls += 1
+
+                    def get_admissions_parquet(self):
+                        parent.adm_calls += 1
+
+                    def get_as_of_admissions_parquet(self):
+                        parent.asof_calls += 1
+
+                class _Loader:
+                    cache_mgr = _Cache()
+
+                self.loader = _Loader()
+
+            def warmup_scores(self):
+                self.scores_warmed += 1
+                return 1
+
+        class _Briefings:
+            def get_status(self, **kw):
+                return {"feeds": {"f": {"cached": True, "stale": False}}}
+
+        class _Mgr:
+            def __init__(self, data_dir, rmgr, ctx):
+                self.data_dir = data_dir
+                self.remote_store = rmgr.store
+                self.shared_remote_mgr = rmgr
+                self.briefing_feeds = _Briefings()
+                self.ctx = ctx
+
+            def get_context(self, hid):
+                return self.ctx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cfg = _web_cfg(d, VIZ_SYNC_INTERVAL_HOURS="6", VIZ_TRUTH_SYNC_INTERVAL_MINUTES="5")
+            rmgr = _RemoteMgr(_Store())
+            ctx = _Ctx()
+            sched = WebSyncScheduler(_Mgr(d, rmgr, ctx), cfg)
+            sched._last_sync_at = time.time()
+            sched._last_briefing_at = time.time()
+            sched._last_truth_sync_at = time.time() - 400.0  # truth interval elapsed, 6h full sync has not
+
+            sched.run_once()
+            self.assertEqual(rmgr.full_syncs, 0)
+            self.assertEqual(rmgr.truth_calls, ["flusight"])
+            self.assertEqual((ctx.oracle_calls, ctx.adm_calls, ctx.asof_calls, ctx.scores_warmed), (1, 1, 1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

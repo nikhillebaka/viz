@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import polars as pl
 
@@ -637,10 +637,7 @@ class RemoteManager:
                 if lm and (truth_last_modified is None or lm > truth_last_modified):
                     truth_last_modified = lm
                 prev_t = man_truth.get(kind, {})
-                if prev_t:
-                    if prev_t.get("etag") != t_desc["etag"]:
-                        truth_changed = True
-                elif kind == "oracle" or not man_truth:
+                if prev_t.get("etag") != t_desc["etag"]:
                     truth_changed = True
 
         season_list = []
@@ -1352,15 +1349,17 @@ class RemoteManager:
         client: HubTransport,
         spec: HubSpec,
         man: Dict[str, Any],
-        job: SyncJob,
+        job: Optional[SyncJob] = None,
         *,
         cal: CalendarSpec = DEFAULT_FLUSIGHT_CALENDAR,
         pad_single_digit_fips: bool = True,
         aux_objs: Optional[Dict[str, RemoteObject]] = None,
         target_ids: Optional[List[str]] = None,
+        seasons: Optional[Sequence[str]] = None,
+        truth_objs: Optional[Dict[str, RemoteObject]] = None,
     ) -> bool:
         truth = man.setdefault("truth", {})
-        objs = {o.key: o for o in client.list("target-data/")}
+        objs = truth_objs if truth_objs is not None else {o.key: o for o in client.list("target-data/")}
         today_iso = _utcnow()[:10]
         null_vals = ["", "NA", "null", "NaN", "None", "NULL"]
         plan = _resolve_truth_plan(objs, aux_objs=aux_objs)
@@ -1459,10 +1458,13 @@ class RemoteManager:
         except TransportError:
             snaps = []
         have = set(truth.get("as_of", {}).get("snapshots", []))
+        active_seasons = set(seasons) if seasons is not None else (
+            set(job.seasons) if job is not None else set(man.get("seasons") or [])
+        )
         wanted = []
         for o in snaps:
             d = SNAPSHOT_KEY_RE.match(o.key).group(1)
-            if d > local_max and season_for_date(d, calendar=cal) in job.seasons and d not in have:
+            if d > local_max and season_for_date(d, calendar=cal) in active_seasons and d not in have:
                 wanted.append((d, o))
         if wanted:
             dest = self.store.truth_path(spec.id, "as_of")
@@ -1483,6 +1485,90 @@ class RemoteManager:
             truth_updated = True
 
         return truth_updated
+
+    def sync_truth_only(self, hub_id: str, *, cancel_event: Optional[threading.Event] = None) -> bool:
+        """
+        Fast truth-only check and incremental sync for an already-synced hub.
+        Lists only `target-data/` (avoiding `model-output/` listings) and updates
+        oracle/admissions/time-series parquets + manifest truth entries when changed.
+        """
+        spec = self._require(hub_id)
+        if not self.store.has_data(hub_id) or self.is_busy():
+            return False
+
+        client = self._client_for_spec(spec, cancel_event=cancel_event)
+        t_objs = {o.key: o for o in client.list("target-data/")}
+        aux_objs: Optional[Dict[str, RemoteObject]] = None
+        plan = _resolve_truth_plan(t_objs)
+        if t_objs and (not plan or any(k.startswith("target-data/season_") for k in t_objs)):
+            try:
+                aux_objs = {o.key: o for o in client.list("auxiliary-data/")}
+            except TransportError:
+                aux_objs = {}
+            plan = _resolve_truth_plan(t_objs, aux_objs=aux_objs)
+
+        man = self.store.load_manifest(hub_id)
+        man_truth = man.get("truth") or {}
+        needs_truth = any(
+            man_truth.get(kind, {}).get("etag") != desc["etag"]
+            or not self.store.truth_path(hub_id, kind).exists()
+            for kind, desc in plan.items()
+        )
+        if not needs_truth:
+            return False
+
+        hub_dir = self.store.hub_dir(spec.id)
+        tasks_dict: Optional[Dict[str, Any]] = None
+        tasks_path = hub_dir / "hub-config" / "tasks.json"
+        if tasks_path.is_file():
+            try:
+                loaded_tasks = json.loads(tasks_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_tasks, dict):
+                    tasks_dict = loaded_tasks
+            except Exception:
+                tasks_dict = None
+        loc_dest = self.store.locations_path(spec.id)
+        hub_geo = build_geo_graph(
+            loc_dest if loc_dest.exists() else None,
+            tasks_config=tasks_dict,
+            fallback_us=False,
+        )
+        cal = infer_calendar(tasks_dict) if tasks_dict is not None else self._hub_calendar(hub_id)
+        target_ids = VizConfig(hub_dir).get_targets() if (hub_dir / "hub-config").is_dir() else None
+
+        man_mut = self.store.load_manifest(hub_id, mutable=True)
+        try:
+            updated = self._sync_truth(
+                client,
+                spec,
+                man_mut,
+                None,
+                cal=cal,
+                pad_single_digit_fips=hub_geo.uses_us_fips,
+                aux_objs=aux_objs,
+                target_ids=target_ids,
+                seasons=list(man_mut.get("seasons") or []),
+                truth_objs=t_objs,
+            )
+        except SyncCancelled:
+            return False
+        if not updated:
+            return False
+
+        with self._manifest_lock(hub_id):
+            fresh = self.store.load_manifest(hub_id, mutable=True)
+            fresh["truth"] = man_mut.get("truth", {})
+            fresh["last_truth_sync"] = _utcnow()
+            if isinstance(fresh.get("pending"), dict):
+                fresh["pending"]["truth_changed"] = False
+                fresh["pending"]["truth_error"] = None
+            self.store.save_manifest(hub_id, fresh)
+
+        try:
+            self._on_inventory_change(hub_id, [])
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Post-truth-sync indexing failed for %s: %s", hub_id, exc)
+        return True
 
 
 class LocalAutoUpdater:

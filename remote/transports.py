@@ -5,6 +5,7 @@ Standard library only (`urllib` + `xml.etree.ElementTree` + `json`).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import http.client
@@ -16,7 +17,7 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -139,26 +140,36 @@ class _BaseHTTPTransport:
         except ValueError:
             return None
 
-    def _http_get(
+    def _http_get_conditional(
         self,
         url: str,
         *,
         headers: Optional[Dict[str, str]] = None,
+        if_none_match: Optional[str] = None,
         service_label: str = "remote",
         denied_msg: Optional[str] = None,
         rate_limit_msg: Optional[str] = None,
-    ) -> bytes:
+    ) -> Tuple[int, bytes, str]:
+        """Fetch `url` with optional `If-None-Match` ETag validation, returning `(status, body, etag)`."""
         delay = 0.5
         req_headers = {"User-Agent": USER_AGENT}
         if headers:
             req_headers.update(headers)
+        if if_none_match:
+            req_headers["If-None-Match"] = if_none_match
         for attempt in range(self.retries + 1):
             self._check_cancel()
             req = urllib.request.Request(url, headers=req_headers)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return resp.read()
+                    etag = ""
+                    if getattr(resp, "headers", None) is not None:
+                        etag = str(resp.headers.get("ETag") or "").strip()
+                    return (200, resp.read(), etag)
             except urllib.error.HTTPError as exc:
+                if exc.code == 304:
+                    exc.close()
+                    return (304, b"", if_none_match or "")
                 if exc.code == 404:
                     raise TransportNotFound(f"Not found: {url}") from exc
                 if exc.code in (401, 403, 429):
@@ -229,6 +240,24 @@ class _BaseHTTPTransport:
                 raise TransportError(f"Connection interrupted reaching {service_label} ({url}): {exc}") from exc
         raise TransportError(f"Failed to fetch {url}")
 
+    def _http_get(
+        self,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        service_label: str = "remote",
+        denied_msg: Optional[str] = None,
+        rate_limit_msg: Optional[str] = None,
+    ) -> bytes:
+        _, body, _ = self._http_get_conditional(
+            url,
+            headers=headers,
+            service_label=service_label,
+            denied_msg=denied_msg,
+            rate_limit_msg=rate_limit_msg,
+        )
+        return body
+
 
 class S3Transport(_BaseHTTPTransport):
     """Anonymous, read-only access to one public S3 bucket using ListObjectsV2."""
@@ -298,6 +327,17 @@ class S3Transport(_BaseHTTPTransport):
         return objects
 
 
+_GH_TREE_CACHE: "OrderedDict[Tuple[str, str, str, bool], Tuple[str, List[RemoteObject], bool]]" = OrderedDict()
+_GH_TREE_CACHE_LOCK = threading.Lock()
+_GH_TREE_CACHE_MAX = 64
+
+
+def clear_github_tree_cache() -> None:
+    """Clear the process-wide ETag cache for GitHub Git Trees listings."""
+    with _GH_TREE_CACHE_LOCK:
+        _GH_TREE_CACHE.clear()
+
+
 class GitHubTransport(_BaseHTTPTransport):
     """
     Read-only access to a public (or token-authenticated) Hubverse GitHub repository.
@@ -342,6 +382,16 @@ class GitHubTransport(_BaseHTTPTransport):
                 return self._tree
             self.last_listing_truncated = False
             url = f"{self.api_base}/repos/{self.repo}/git/trees/{urllib.parse.quote(self.branch)}?recursive=1"
+            cache_key = (self.api_base, self.repo, self.branch, bool(self.token))
+            cached_etag: Optional[str] = None
+            cached_objs: Optional[List[RemoteObject]] = None
+            cached_trunc = False
+            with _GH_TREE_CACHE_LOCK:
+                hit = _GH_TREE_CACHE.get(cache_key)
+                if hit is not None:
+                    cached_etag, cached_objs, cached_trunc = hit
+                    _GH_TREE_CACHE.move_to_end(cache_key)
+
             rate_msg = (
                 f"GitHub API rate limit exceeded for '{self.repo}'."
                 if self.token
@@ -352,13 +402,19 @@ class GitHubTransport(_BaseHTTPTransport):
                 if self.token
                 else f"Access denied from GitHub API for '{self.repo}' (repository may be private)."
             )
-            body = self._http_get(
+            status, body, resp_etag = self._http_get_conditional(
                 url,
                 headers=self._api_headers(),
+                if_none_match=cached_etag,
                 service_label="GitHub API",
                 denied_msg=denied_msg,
                 rate_limit_msg=rate_msg,
             )
+            if status == 304 and cached_objs is not None:
+                self.last_listing_truncated = bool(cached_trunc)
+                self._tree = list(cached_objs)
+                return self._tree
+
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
@@ -383,6 +439,12 @@ class GitHubTransport(_BaseHTTPTransport):
                         last_modified="",
                     )
                 )
+            if resp_etag:
+                with _GH_TREE_CACHE_LOCK:
+                    _GH_TREE_CACHE[cache_key] = (resp_etag, list(objs), bool(self.last_listing_truncated))
+                    _GH_TREE_CACHE.move_to_end(cache_key)
+                    while len(_GH_TREE_CACHE) > _GH_TREE_CACHE_MAX:
+                        _GH_TREE_CACHE.popitem(last=False)
             self._tree = objs
             return objs
 

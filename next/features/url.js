@@ -101,7 +101,14 @@ export function defaults(manifest, sel) {
         ? "US"
         : (tMeta?.locations?.find((id) => manifest.locationById.has(id)) ?? manifest.locations?.[0]?.id ?? "US");
   const base = manifest.baselineFor?.(target) ?? manifest.baseline;
-  const picks = (manifest.recommended || []).filter((id) => id !== base && manifest.modelById.has(id)).slice(0, 3);
+  let picks = (manifest.recommended || []).filter((id) => id !== base && manifest.modelById.has(id)).slice(0, 3);
+  if (!picks.length && Array.isArray(manifest.models)) {
+    picks = manifest.models
+      .filter((m) => m?.id && m.id !== base && !m.baseline && (!target || !Array.isArray(m.targets) || !m.targets.length || m.targets.includes(target)))
+      .sort((a, b) => (b.designated ? 1 : 0) - (a.designated ? 1 : 0) || String(b.last || "").localeCompare(String(a.last || "")) || String(a.id).localeCompare(String(b.id)))
+      .slice(0, 3)
+      .map((m) => m.id);
+  }
   const def = create({ selected: picks });
   return { target, location, date: defaultDate(manifest, sel ?? def), sel: def, levels: [...DEFAULT_LEVELS], layers: [...DEFAULT_LAYERS], rulers: false, focus: null };
 }

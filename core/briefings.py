@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import logging
 import math
@@ -1940,7 +1941,7 @@ class BriefingBuilder:
             w_d = match.get("pct_1wk")
             kpis.append({
                 "label": f"{match['label']} wastewater",
-                "value": f"{match['latest_wval']:.1f}",
+                "value": str(Decimal(str(match["latest_wval"])).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)),
                 "unit": "WVAL",
                 "sub": f"{match['sites']} sites · {w_d:+.1f}% wk/wk" if w_d is not None else f"{match['sites']} sites",
             })

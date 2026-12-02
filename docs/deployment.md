@@ -67,10 +67,11 @@ Signed-in users can save hubs under `/data/users/<sha256(id)>/`; idle hubs are p
 | `VIZ_DATA_DIR` | `.cache` | Persistent directory for synced public hubs, briefings, surveillance, and saved user hubs |
 | `VIZ_SCRATCH_DIR` | `<tmp>/viz-ephem` | Scratch directory for temporary uploaded hubs |
 | `VIZ_AUTO_SYNC` | `1` | Background scheduler for public hubs, briefing feeds, and surveillance data |
-| `VIZ_SYNC_INTERVAL_HOURS` | `6` | Hub check/sync interval. A hub whose sync keeps failing retries with exponential backoff (15 min, doubling, capped at this interval) |
+| `VIZ_SYNC_INTERVAL_HOURS` | `6` | Full hub check/sync interval in hours (or set `VIZ_SYNC_INTERVAL_MINUTES`, min `3`). A hub whose sync keeps failing retries with exponential backoff (15 min, doubling, capped at this interval) |
+| `VIZ_TRUTH_SYNC_INTERVAL_MINUTES` | `5` | Fast truth-only check interval in minutes (`target-data/` only; min `2`, `0` disables) so new truth releases recompute scores without waiting for the 6h forecast sync |
 | `VIZ_BRIEFING_REFRESH_HOURS` | `6` | Briefing feed refresh interval (surveillance data refreshes on its own daily/weekly schedule) |
 | `VIZ_PUBLIC_HUBS` | *(all built-in)* | Optional comma-separated subset of hub IDs to auto-sync |
-| `VIZ_SYNC_SEASONS` | *(latest)* | Optional comma-separated seasons to sync on cold startup |
+| `VIZ_SYNC_SEASONS` | *(all)* | By default all available seasons sync and missing past seasons backfill automatically; set `latest` for current season + rollovers only, or a comma-separated season list |
 | `GITHUB_TOKEN` | `""` | Optional token for higher GitHub API rate limits during sync and surveillance builds |
 | `VIZ_EPHEM_TTL_SECONDS` | `1800` | Sliding idle TTL for temporary uploads; the browser cookie is refreshed on use |
 | `VIZ_EPHEM_MAX_TOTAL_MB` | `2048` | Temporary-upload budget, including in-flight uploads. When full, only hubs idle for 10+ minutes are reclaimed (oldest first); otherwise `507` |

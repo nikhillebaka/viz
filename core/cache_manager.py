@@ -42,6 +42,7 @@ logger = logging.getLogger("viz.cache")
 
 CACHE_SCHEMA_VERSION = 2
 SNAPSHOT_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.csv$")
+_UNSET = object()
 
 
 def filter_quantile_rows(df: pl.DataFrame) -> pl.DataFrame:
@@ -180,12 +181,15 @@ class ParquetCacheManager:
         self._missing_logged: set = set()
         self._fresh_lock = threading.Lock()
         self._fresh_pq_cache: Dict[str, Tuple[Optional[Path], Any]] = {}
+        self._self_remote_hub_id_cached: Any = _UNSET
+        self._target_hints_cache: Optional[Tuple[Any, str, List[str], Optional[str]]] = None
 
         self._ensure_dirs()
 
     def invalidate_fresh_cache(self) -> None:
         with self._fresh_lock:
             self._fresh_pq_cache.clear()
+            self._target_hints_cache = None
 
     def _calendar(self):
         if self._calendar_provider is not None:
@@ -338,6 +342,11 @@ class ParquetCacheManager:
                 or saved.get("count") != fingerprint["count"]
                 or abs(saved.get("max_mtime", 0.0) - fingerprint["max_mtime"]) >= 1e-3
                 or saved.get("total_size") != fingerprint["total_size"]
+            ):
+                return False
+            if (
+                "oracle_reconcile_v" in fingerprint
+                and saved.get("oracle_reconcile_v") != fingerprint.get("oracle_reconcile_v")
             ):
                 return False
             if "paths" in fingerprint and saved.get("paths") != fingerprint["paths"]:
@@ -1211,6 +1220,57 @@ class ParquetCacheManager:
             return []
         return list(self._peer_truth_provider())
 
+    def _self_remote_hub_id(self) -> Optional[str]:
+        """If this cache manager sits directly on a synced remote hub directory, return its hub id."""
+        if self._self_remote_hub_id_cached is not _UNSET:
+            return self._self_remote_hub_id_cached
+        if self.remote_store is None:
+            self._self_remote_hub_id_cached = None
+            return None
+        try:
+            root = self.remote_store.root.resolve()
+            if self.base_dir.parent != root:
+                self._self_remote_hub_id_cached = None
+                return None
+            hid = self.base_dir.name
+            if self.remote_store.get_spec(hid) is not None:
+                self._self_remote_hub_id_cached = hid
+                return hid
+        except Exception:
+            return None
+        return None
+
+    def _viz_config_mtime(self) -> Tuple[int, int]:
+        p = self.base_dir / "viz.config.json"
+        try:
+            st = p.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    def _target_hints(self) -> Tuple[str, List[str], Optional[str]]:
+        """Cached `(default_target, all_targets, flu_hosp_target)` keyed by tasks.json and viz.config.json mtimes."""
+        stamp = (self._tasks_and_locations_stamp(), self._viz_config_mtime())
+        with self._fresh_lock:
+            cached = self._target_hints_cache
+        if cached is not None and cached[0] == stamp:
+            return cached[1], list(cached[2]), cached[3]
+        from viz.core.config import VizConfig
+        cfg = VizConfig(self.base_dir)
+        default_target = cfg.get_default_target()
+        all_targets = cfg.get_targets()
+        weekly = cfg.get_weekly_targets() or all_targets
+        flu_hosp_target = next(
+            (
+                t for t in weekly
+                if is_flu_hosp_target(t) and not cfg.get_target_metadata(t).get("is_categorical")
+            ),
+            None,
+        )
+        with self._fresh_lock:
+            self._target_hints_cache = (stamp, default_target, list(all_targets), flu_hosp_target)
+        return default_target, list(all_targets), flu_hosp_target
+
     def _remote_oracle_inferred_as_of(self, hub_id: str, kind: str) -> Optional[str]:
         man = self.remote_store.load_manifest(hub_id)
         entry = (man.get("truth") or {}).get(kind) or {}
@@ -1223,9 +1283,16 @@ class ParquetCacheManager:
     def get_oracle_parquet(self) -> Optional[Path]:
         """
         Reconcile oracle/truth observations across ALL Hubverse `target-data/` layouts
-        (`oracle-output`, `time-series`, `latest-data`, RespiCast `latest-*.csv`), compatible
-        remote hubs, and sibling local hubs.
+        (`oracle-output`, `time-series`, `latest-data`, RespiCast `latest-*.csv`, and flu-hosp
+        admissions when relevant), compatible remote hubs, and sibling local hubs.
         """
+        allowed_targets, allowed_locations = self._allowed_scope()
+        default_target, all_target_ids, flu_hosp_target = self._target_hints()
+        if flu_hosp_target is None and allowed_targets:
+            flu_hosp_target = next((t for t in sorted(allowed_targets) if is_flu_hosp_target(t)), None)
+        self_rid = self._self_remote_hub_id()
+        _self_as_of = (lambda k: self._remote_oracle_inferred_as_of(self_rid, k)) if self_rid else (lambda _k: None)
+
         sources: List[TruthSource] = []
 
         repo_oracle = self._first_existing([
@@ -1234,7 +1301,14 @@ class ParquetCacheManager:
             self.target_data_dir / "oracle.parquet",
         ])
         if repo_oracle is not None:
-            sources.append(TruthSource(source_id="repo", label="repo", kind="oracle", priority=PRIORITY_REPO, path=repo_oracle))
+            sources.append(TruthSource(
+                source_id="repo",
+                label="repo",
+                kind="oracle",
+                priority=PRIORITY_REPO,
+                path=repo_oracle,
+                inferred_as_of=_self_as_of("oracle"),
+            ))
 
         repo_ts = self._first_existing([
             self.target_data_dir / "time-series.parquet",
@@ -1242,7 +1316,14 @@ class ParquetCacheManager:
             self.target_data_dir / "time_series.parquet",
         ])
         if repo_ts is not None:
-            sources.append(TruthSource(source_id="repo_ts", label="repo time-series", kind="time_series", priority=PRIORITY_REPO - 1, path=repo_ts))
+            sources.append(TruthSource(
+                source_id="repo_ts",
+                label="repo time-series",
+                kind="time_series",
+                priority=PRIORITY_REPO - 1,
+                path=repo_ts,
+                inferred_as_of=_self_as_of("time_series"),
+            ))
 
         repo_latest = self._first_existing([
             self.target_data_dir / "latest-data.parquet",
@@ -1250,7 +1331,29 @@ class ParquetCacheManager:
             self.target_data_dir / "latest.parquet",
         ])
         if repo_latest is not None:
-            sources.append(TruthSource(source_id="repo_latest", label="repo latest", kind="latest", priority=PRIORITY_REPO - 2, path=repo_latest))
+            sources.append(TruthSource(
+                source_id="repo_latest",
+                label="repo latest",
+                kind="latest",
+                priority=PRIORITY_REPO - 2,
+                path=repo_latest,
+                inferred_as_of=_self_as_of("latest"),
+            ))
+
+        if flu_hosp_target is not None:
+            repo_adm = self._first_existing([
+                self.target_data_dir / "admissions.parquet",
+                self.target_data_dir / "target-hospital-admissions.csv",
+            ])
+            if repo_adm is not None:
+                sources.append(TruthSource(
+                    source_id="repo_adm",
+                    label="repo admissions",
+                    kind="admissions",
+                    priority=PRIORITY_REPO - 3,
+                    path=repo_adm,
+                    inferred_as_of=_self_as_of("admissions"),
+                ))
 
         if self.target_data_dir.is_dir():
             for p_respi in sorted(self.target_data_dir.glob("latest-*.csv")):
@@ -1291,7 +1394,10 @@ class ParquetCacheManager:
 
         remote_ids = self.active_remote_hub_ids()
         for hub_id in remote_ids:
-            for kind, prio_off in (("oracle", 0), ("time_series", -1), ("latest", -2)):
+            remote_kinds = [("oracle", 0), ("time_series", -1), ("latest", -2)]
+            if flu_hosp_target is not None:
+                remote_kinds.append(("admissions", -3))
+            for kind, prio_off in remote_kinds:
                 if kind not in TRUTH_FILES:
                     continue
                 p = self.remote_store.truth_path(hub_id, kind)
@@ -1330,14 +1436,9 @@ class ParquetCacheManager:
         has_external = any(s.priority < PRIORITY_REPO - 5 for s in sources)
         cache_name = "oracle_hub" if has_external else "oracle"
         file_paths = [s.path for s in sources if s.path is not None]
-        allowed_targets, allowed_locations = self._allowed_scope()
         pad_fips = self._pad_fips()
 
         def _build_reconciled() -> Optional[pl.DataFrame]:
-            from viz.core.config import VizConfig
-            cfg = VizConfig(self.base_dir)
-            default_target = cfg.get_default_target()
-            all_target_ids = cfg.get_targets()
             self.warning_registry.clear("truth")
             pairs: List[Tuple[TruthSource, pl.DataFrame]] = []
             for src in sources:
@@ -1345,6 +1446,8 @@ class ParquetCacheManager:
                     continue
                 df = self._read_truth_file(src.path)
                 if df is not None and not df.is_empty():
+                    if src.kind == "admissions" and flu_hosp_target and "target" not in df.columns:
+                        df = df.with_columns(pl.lit(flu_hosp_target).alias("target"))
                     pairs.append((src, df))
             if not pairs:
                 return None
@@ -1361,7 +1464,7 @@ class ParquetCacheManager:
                 target_ids=all_target_ids,
             )
 
-        return self._build_cached_table(cache_name, file_paths, _build_reconciled)
+        return self._build_cached_table(cache_name, file_paths, _build_reconciled, extra_meta={"oracle_reconcile_v": 2})
 
     def _hub_truth_files(self, kind: str) -> List[Path]:
         """Truth tables copied from active compatible hubs (empty for the CLI or when no hub is synced)."""
@@ -1376,19 +1479,26 @@ class ParquetCacheManager:
 
     def get_admissions_parquet(self, target: Optional[str] = None) -> Optional[Path]:
         """Reconcile admissions surveillance across repo target-data, surveillance archives, S3 hubs, and sibling hubs."""
-        from viz.core.config import VizConfig
-        cfg = VizConfig(self.base_dir)
+        default_target, _, flu_hosp_target = self._target_hints()
         if not target:
-            target = next((t for t in cfg.get_weekly_targets() if is_flu_hosp_target(t)), None) or cfg.get_default_target()
+            target = flu_hosp_target or default_target
 
         _, allowed_locations = self._allowed_scope()
+        self_rid = self._self_remote_hub_id()
         sources: List[TruthSource] = []
         repo_adm = self._first_existing([
             self.target_data_dir / "admissions.parquet",
             self.target_data_dir / "target-hospital-admissions.csv",
         ])
         if repo_adm is not None:
-            sources.append(TruthSource(source_id="repo_adm", label="repo", kind="admissions", priority=PRIORITY_REPO, path=repo_adm))
+            sources.append(TruthSource(
+                source_id="repo_adm",
+                label="repo",
+                kind="admissions",
+                priority=PRIORITY_REPO,
+                path=repo_adm,
+                inferred_as_of=self._remote_oracle_inferred_as_of(self_rid, "admissions") if self_rid else None,
+            ))
         legacy_adm = self.auxiliary_data_dir / "surveillance" / "target-hospital-admissions.csv"
         if legacy_adm.is_file():
             sources.append(TruthSource(source_id="repo_aux_adm", label="repo archive", kind="admissions", priority=PRIORITY_REPO - 5, path=legacy_adm))
@@ -1441,7 +1551,7 @@ class ParquetCacheManager:
 
         has_external = any(s.priority in (PRIORITY_REMOTE, PRIORITY_PEER) for s in sources)
         base_name = "admissions_hub" if has_external else "admissions"
-        default_flu_hosp = next((t for t in cfg.get_weekly_targets() if is_flu_hosp_target(t)), None) or "wk inc flu hosp"
+        default_flu_hosp = flu_hosp_target or "wk inc flu hosp"
         cache_name = base_name if target == default_flu_hosp else f"{base_name}_{hashlib.sha1(target.encode('utf-8')).hexdigest()[:8]}"
         file_paths = [s.path for s in sources if s.path is not None]
 

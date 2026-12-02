@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 import polars as pl
 
@@ -614,13 +614,17 @@ class HubContext:
         except Exception:
             return None
 
-    def invalidate_all(self):
-        """Clear every in-memory and derived score cache layer on this HubContext."""
+    def invalidate_all(self, *, clear_disk_scores: bool = True):
+        """Clear in-memory caches and optionally wipe on-disk materialized score tables."""
         self.loader.invalidate_inventory()
         self.loader.ensemble_mgr.clear_cached_forecasts()
         self.eval_engine.clear_cache()
-        if hasattr(self.eval_engine, "prescore"):
-            self.eval_engine.prescore.invalidate()
+        prescore = getattr(self.eval_engine, "prescore", None)
+        if prescore is not None:
+            if clear_disk_scores:
+                prescore.invalidate()
+            elif hasattr(prescore, "clear_memory"):
+                prescore.clear_memory()
         self.next_data.invalidate()
 
     def release_memory(self):
@@ -640,13 +644,16 @@ class HubContext:
         except Exception:
             pass
         prescore = getattr(self.eval_engine, "prescore", None)
-        if prescore is not None and hasattr(prescore, "_mem_cache"):
-            lock = getattr(prescore, "_mem_lock", None)
-            if lock is not None:
-                with lock:
+        if prescore is not None:
+            if hasattr(prescore, "clear_memory"):
+                prescore.clear_memory()
+            elif hasattr(prescore, "_mem_cache"):
+                lock = getattr(prescore, "_mem_lock", None)
+                if lock is not None:
+                    with lock:
+                        prescore._mem_cache.clear()
+                else:
                     prescore._mem_cache.clear()
-            else:
-                prescore._mem_cache.clear()
         try:
             self.next_data.invalidate()
         except Exception:
@@ -654,7 +661,7 @@ class HubContext:
 
     def _on_hub_inventory_change(self, hub_id: str, changed_models: List[str], *, propagate: bool = True):
         """Invalidate every in-memory cache for this workspace hub after a remote sync/toggle/remove."""
-        self.invalidate_all()
+        self.invalidate_all(clear_disk_scores=False)
         cache = self.loader.cache_mgr
         if not self.loader.remote_store.has_data(hub_id):
             shutil.rmtree(cache.hub_models_cache_dir / hub_id, ignore_errors=True)
@@ -667,6 +674,39 @@ class HubContext:
         self.loader.scan_models(force_refresh=True)
         if propagate and self._on_shared_change is not None:
             self._on_shared_change()
+
+    def warmup_scores(self, targets: Optional[Sequence[str]] = None) -> int:
+        """Materialize pre-scored task tables for quantile targets so score views respond immediately."""
+        try:
+            oracle = self.loader.get_oracle(as_polars=True)
+            all_models = self.loader.scan_models()
+        except Exception as exc:
+            logger.warning("Score warmup skipped for %s: %s", self.hub_id, exc)
+            return 0
+        if oracle is None or oracle.is_empty() or not all_models:
+            return 0
+
+        target_list = list(targets) if targets is not None else list(self.config.get_weekly_targets())
+        model_ids = list(all_models.keys())
+        warmed = 0
+        for t in target_list:
+            try:
+                meta = self.config.get_target_metadata(t)
+                if meta.get("is_categorical") and "quantile" not in (meta.get("output_types") or []):
+                    continue
+                extra_cols = sorted(self.config.get_extra_task_ids(t).keys())
+                self.eval_engine.prescore.get_model_task_scores(
+                    t,
+                    model_ids,
+                    all_models,
+                    oracle,
+                    non_negative=self.config.is_target_non_negative(t),
+                    extra_task_ids=extra_cols,
+                )
+                warmed += 1
+            except Exception as exc:
+                logger.warning("Score warmup failed for %s (%s): %s", self.hub_id, t, exc)
+        return warmed
 
 
 def native_picker_available() -> bool:
@@ -1051,13 +1091,18 @@ class HubManager:
                 self.registry.set_active(next_id, allow_remote=next_id.startswith(REMOTE_HUB_PREFIX))
             self._refresh_cached_server_config()
         with self._lock:
-            self._contexts.pop(remote_ws_id, None)
+            popped = self._contexts.pop(remote_ws_id, None)
             loaded = list(self._contexts.values()) + list(self._private_contexts.values())
+        if popped is not None:
+            try:
+                popped.invalidate_all(clear_disk_scores=False)
+            except Exception:
+                pass
         if not loaded:
             return
         loaded[0]._on_hub_inventory_change(hub_id, changed_models, propagate=False)
         for ctx in loaded[1:]:
-            ctx.invalidate_all()
+            ctx.invalidate_all(clear_disk_scores=False)
             if not self.remote_store.has_data(hub_id):
                 shutil.rmtree(ctx.hub_models_cache_dir / hub_id, ignore_errors=True)
             ctx.loader.scan_models(force_refresh=True)

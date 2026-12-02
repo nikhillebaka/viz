@@ -111,6 +111,7 @@ class WebConfig:
     max_private_loaded: int
     auto_sync: bool
     sync_interval_hours: float
+    truth_sync_interval_minutes: float
     briefing_refresh_hours: float
     public_hubs: Optional[Tuple[str, ...]]
     sync_seasons: Optional[Tuple[str, ...]]
@@ -142,6 +143,24 @@ class WebConfig:
                 f"Invalid value for VIZ_COOKIE_SECURE: {cookie_secure_raw!r} "
                 "(expected auto, or a boolean such as 1/0, true/false, yes/no, on/off)"
             )
+
+        raw_mins = os.environ.get("VIZ_SYNC_INTERVAL_MINUTES")
+        raw_hrs = os.environ.get("VIZ_SYNC_INTERVAL_HOURS")
+        mins_set = raw_mins is not None and bool(raw_mins.strip())
+        hrs_set = raw_hrs is not None and bool(raw_hrs.strip())
+        # Validate both overrides eagerly so invalid values (e.g. "bad", "nan") fail fast.
+        mins_val = _env_float("VIZ_SYNC_INTERVAL_MINUTES", 360.0, minimum=3.0)
+        hrs_val = _env_float("VIZ_SYNC_INTERVAL_HOURS", 6.0, minimum=0.05)
+        if mins_set:
+            sync_interval_hours = mins_val / 60.0
+        elif hrs_set:
+            sync_interval_hours = hrs_val
+        else:
+            sync_interval_hours = 6.0
+
+        truth_mins_val = _env_float("VIZ_TRUTH_SYNC_INTERVAL_MINUTES", 5.0, minimum=0.0)
+        if truth_mins_val > 0.0:
+            truth_mins_val = max(2.0, truth_mins_val)
 
         _ = data_dir  # reserved for future data_dir-derived defaults
         return cls(
@@ -186,7 +205,8 @@ class WebConfig:
             user_cold_after_seconds=_env_int("VIZ_USER_COLD_AFTER_HOURS", 24, minimum=1) * 3600,
             max_private_loaded=_env_int("VIZ_MAX_PRIVATE_HUBS_LOADED", 4, minimum=1),
             auto_sync=_env_bool("VIZ_AUTO_SYNC", True),
-            sync_interval_hours=_env_float("VIZ_SYNC_INTERVAL_HOURS", 6.0, minimum=0.25),
+            sync_interval_hours=sync_interval_hours,
+            truth_sync_interval_minutes=truth_mins_val,
             briefing_refresh_hours=_env_float("VIZ_BRIEFING_REFRESH_HOURS", 6.0, minimum=0.25),
             public_hubs=public_raw or None,
             sync_seasons=seasons_raw or None,

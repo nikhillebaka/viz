@@ -20,7 +20,13 @@ import conftest  # noqa: F401
 from viz.core.data_loader import SandboxDataLoader
 from viz.remote.hubs import HubSpec
 from viz.remote.sync import RemoteManager
-from viz.remote.transports import GitHubTransport, TransportError, TransportNotFound, validate_github_repo
+from viz.remote.transports import (
+    GitHubTransport,
+    TransportError,
+    TransportNotFound,
+    clear_github_tree_cache,
+    validate_github_repo,
+)
 
 
 class FakeGitHub:
@@ -29,6 +35,7 @@ class FakeGitHub:
     def __init__(self):
         self.repos = {}  # (owner/repo, branch) -> {path: bytes}
         self.tree_calls = 0
+        self.tree_304 = 0
         self.raw_calls = 0
         self.rate_limit = False
         parent = self
@@ -61,7 +68,15 @@ class FakeGitHub:
                         }
                         for k, v in sorted(files.items())
                     ]
-                    self._send(200, json.dumps({"sha": "rootsha", "truncated": False, "tree": tree}).encode("utf-8"))
+                    payload = json.dumps({"sha": "rootsha", "truncated": False, "tree": tree}).encode("utf-8")
+                    etag = f'"{hashlib.sha1(payload).hexdigest()}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        parent.tree_304 += 1
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.end_headers()
+                        return
+                    self._send(200, payload, etag=etag)
                     return
 
                 # Raw file: /<owner>/<repo>/<branch>/<path...>
@@ -78,8 +93,10 @@ class FakeGitHub:
                     return
                 self._send(404, b"Not Found")
 
-            def _send(self, code, body):
+            def _send(self, code, body, *, etag=None):
                 self.send_response(code)
+                if etag:
+                    self.send_header("ETag", etag)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -100,10 +117,12 @@ class FakeGitHub:
 
 class TestGitHubTransport(unittest.TestCase):
     def setUp(self):
+        clear_github_tree_cache()
         self.gh = FakeGitHub()
         self.base = Path(tempfile.mkdtemp())
 
     def tearDown(self):
+        clear_github_tree_cache()
         self.gh.close()
         shutil.rmtree(self.base, ignore_errors=True)
 
@@ -224,6 +243,31 @@ class TestGitHubTransport(unittest.TestCase):
         self.assertEqual(job["status"], "done", job.get("error"))
         self.assertEqual(job["summary"]["added"], 2)  # primary + archive round merged!
         self.assertTrue(loader.remote_store.truth_path("respicast_test", "latest").exists())
+
+    def test_conditional_etag_304_reuses_tree_and_refreshes_on_change(self):
+        self.gh.put("org/etag-hub", "hub-config/admin.json", '{"name":"ETag"}')
+        self.gh.put("org/etag-hub", "model-output/M1/2025-11-05-M1.csv", "a,b\n1,2\n")
+
+        tr1 = GitHubTransport("org/etag-hub", api_base=self.gh.url, raw_base=self.gh.url, retries=0)
+        objs1 = tr1.list("model-output/")
+        self.assertEqual(len(objs1), 1)
+        self.assertEqual(self.gh.tree_calls, 1)
+        self.assertEqual(self.gh.tree_304, 0)
+
+        # Fresh transport instance re-checks upstream with If-None-Match -> 304 Not Modified
+        tr2 = GitHubTransport("org/etag-hub", api_base=self.gh.url, raw_base=self.gh.url, retries=0)
+        objs2 = tr2.list("model-output/")
+        self.assertEqual([o.key for o in objs2], [o.key for o in objs1])
+        self.assertEqual(self.gh.tree_calls, 2)
+        self.assertEqual(self.gh.tree_304, 1)
+
+        # Repo updates -> ETag changes -> 200 OK with new file list
+        self.gh.put("org/etag-hub", "model-output/M1/2025-11-12-M1.csv", "a,b\n3,4\n")
+        tr3 = GitHubTransport("org/etag-hub", api_base=self.gh.url, raw_base=self.gh.url, retries=0)
+        objs3 = tr3.list("model-output/")
+        self.assertEqual(len(objs3), 2)
+        self.assertEqual(self.gh.tree_calls, 3)
+        self.assertEqual(self.gh.tree_304, 1)
 
 
 if __name__ == "__main__":
