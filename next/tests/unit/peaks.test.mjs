@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { weekQuantile, poolWeeks, poolSize } from "../../sections/peaks/pool.js";
+import { weekQuantile, poolWeeks, poolSize, formatSkillCount } from "../../sections/peaks/pool.js";
 
 test("week quantile: first week reaching p of the total", () => {
   const d = ["a", "b", "c", "d"];
@@ -34,4 +34,19 @@ test("pooled size: medians of each quantile over the models that give it", () =>
   assert.deepEqual(s.i50, [90, 140]);
   assert.deepEqual(s.i90, [80, 400]);
   assert.equal(poolSize([]), null);
+});
+
+test("formatSkillCount displays a single N when timing and size counts match, and 'timing / size' when they differ", () => {
+  assert.deepEqual(formatSkillCount({ n_timing: 28, n_size: 28 }), { text: "28", title: null });
+  assert.deepEqual(formatSkillCount({ n_timing: 0, n_size: 0 }), { text: "0", title: null });
+  assert.deepEqual(formatSkillCount(null), { text: "0", title: null });
+
+  assert.deepEqual(formatSkillCount({ n_timing: 0, n_size: 28 }), {
+    text: "0 / 28",
+    title: "Peak week timing: 0 · Peak size: 28",
+  });
+  assert.deepEqual(formatSkillCount({ n_timing: 10, n_size: 0 }), {
+    text: "10 / 0",
+    title: "Peak week timing: 10 · Peak size: 0",
+  });
 });

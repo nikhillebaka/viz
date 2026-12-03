@@ -30,8 +30,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: viz
-          # Track semantic version releases (e.g., 1.1.1) for cluster image updaters, or pin an immutable digest (@sha256:...).
-          image: ghcr.io/nikhillebaka/viz:1.1.1
+          # Track semantic version releases (e.g., 1.1.2) for cluster image updaters, or pin an immutable digest (@sha256:...).
+          image: ghcr.io/nikhillebaka/viz:1.1.2
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

@@ -10,12 +10,12 @@ These rows never enter the weekly quantile tables used by the fan chart and lead
 separate per-model "peak" table (canonical schema below) so the weekly code paths are unchanged.
 """
 
+from bisect import bisect_left
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import numpy as np
 import polars as pl
 
 PEAK_SCHEMA = {
@@ -171,29 +171,54 @@ def peak_quality_warnings(peak: pl.DataFrame, label: str) -> List[str]:
 # Distribution summaries
 # ---------------------------------------------------------------------------------------------------------
 
+@lru_cache(maxsize=4096)
 def _shift(d: str, days: int) -> str:
     return (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=days)).strftime("%Y-%m-%d")
 
 
-def summarize_timing(dates: Sequence[str], probs: Sequence[float], data_cutoff: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def summarize_timing(
+    dates: Sequence[str],
+    probs: Sequence[float],
+    data_cutoff: Optional[str] = None,
+    *,
+    _presorted: bool = False,
+) -> Optional[Dict[str, Any]]:
     """
     Summary of a peak-week pmf on its candidate weeks (sorted dates). Probabilities are renormalized when a
     submission does not sum exactly to one. Intervals are central: the 50% window runs from the week where
     the cumulative probability first reaches 25% to where it reaches 75%.
     """
-    pairs = sorted((d, max(0.0, float(p))) for d, p in zip(dates, probs) if p is not None and not math.isnan(p))
+    raw_pairs = [
+        (d, 0.0 if p < 0.0 else float(p))
+        for d, p in zip(dates, probs)
+        if d is not None and p is not None and not math.isnan(p)
+    ]
+    pairs = raw_pairs if _presorted else sorted(raw_pairs)
     total = sum(p for _, p in pairs)
-    if not pairs or total <= 0:
+    if not pairs or total <= 0.0:
         return None
-    ds = [d for d, _ in pairs]
-    ps = [p / total for _, p in pairs]
-    cdf = np.cumsum(ps)
+    n = len(pairs)
+    inv_total = 1.0 / total
+    ds: List[str] = []
+    ps: List[float] = []
+    cdf: List[float] = []
+    running = 0.0
+    mode_i = 0
+    mode_p = -1.0
+    for i, (d, p) in enumerate(pairs):
+        prob = p * inv_total
+        ds.append(d)
+        ps.append(prob)
+        running += prob
+        cdf.append(running)
+        if prob > mode_p:
+            mode_p = prob
+            mode_i = i
 
     def q(level: float) -> str:
-        idx = int(np.searchsorted(cdf, level - 1e-9))
-        return ds[min(idx, len(ds) - 1)]
+        idx = bisect_left(cdf, level - 1e-9)
+        return ds[idx if idx < n else n - 1]
 
-    mode_i = int(np.argmax(ps))
     out: Dict[str, Any] = {
         "dates": ds,
         "probs": [round(p, 6) for p in ps],
@@ -205,40 +230,79 @@ def summarize_timing(dates: Sequence[str], probs: Sequence[float], data_cutoff: 
         "i90": [q(0.05), q(0.95)],
     }
     if data_cutoff:
-        out["p_passed"] = round(float(sum(p for d, p in zip(ds, ps) if d <= data_cutoff)), 4)
+        out["p_passed"] = round(sum(p for d, p in zip(ds, ps) if d <= data_cutoff), 4)
     return out
 
 
-def _interp_quantile(levels: np.ndarray, values: np.ndarray, q: float) -> Optional[float]:
-    if len(levels) == 0:
+def _interp_quantile(levels: Sequence[float], values: Sequence[float], q: float) -> Optional[float]:
+    n = len(levels)
+    if n == 0:
         return None
-    hit = np.where(np.abs(levels - q) < 1e-6)[0]
-    if len(hit):
-        return float(values[hit[0]])
+    hi = bisect_left(levels, q)
+    if hi > 0 and abs(levels[hi - 1] - q) < 1e-6:
+        idx = hi - 1
+        while idx > 0 and abs(levels[idx - 1] - q) < 1e-6:
+            idx -= 1
+        return float(values[idx])
+    if hi < n and abs(levels[hi] - q) < 1e-6:
+        return float(values[hi])
     if q < levels[0] or q > levels[-1]:
         return None
-    return float(np.interp(q, levels, values))
+    if hi <= 0:
+        return float(values[0])
+    if hi >= n:
+        return float(values[-1])
+    lo = hi - 1
+    x0, x1 = levels[lo], levels[hi]
+    y0, y1 = values[lo], values[hi]
+    if x1 == x0:
+        return float(y0)
+    return float(y0 + (q - x0) * (y1 - y0) / (x1 - x0))
 
 
-def summarize_size(levels: Sequence[float], values: Sequence[float]) -> Optional[Dict[str, Any]]:
+def summarize_size(
+    levels: Sequence[float],
+    values: Sequence[float],
+    *,
+    _presorted: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Median and 50%/90%/95% intervals of a peak-size quantile forecast (sorted, monotone-repaired)."""
-    pairs = sorted((float(l), float(v)) for l, v in zip(levels, values) if v is not None and not math.isnan(v))
+    if _presorted:
+        pairs = list(zip(levels, values))
+    else:
+        pairs = sorted(
+            (float(l), float(v))
+            for l, v in zip(levels, values)
+            if l is not None and v is not None and not math.isnan(l) and not math.isnan(v)
+        )
     if not pairs:
         return None
-    lv = np.array([p[0] for p in pairs])
-    vv = np.maximum.accumulate(np.array([p[1] for p in pairs]))
+    lv: List[float] = []
+    vv: List[float] = []
+    cur_max = -math.inf
+    for l_val, v_val in pairs:
+        if _presorted:
+            if l_val is None or v_val is None or math.isnan(l_val) or math.isnan(v_val):
+                continue
+            l_val = float(l_val)
+            v_val = float(v_val)
+        lv.append(l_val)
+        if v_val > cur_max:
+            cur_max = v_val
+        vv.append(cur_max)
+    if not lv:
+        return None
     med = _interp_quantile(lv, vv, 0.5)
     if med is None:
         return None
-    out = {
+    return {
         "median": med,
         "i50": [_interp_quantile(lv, vv, 0.25), _interp_quantile(lv, vv, 0.75)],
         "i90": [_interp_quantile(lv, vv, 0.05), _interp_quantile(lv, vv, 0.95)],
         "i95": [_interp_quantile(lv, vv, 0.025), _interp_quantile(lv, vv, 0.975)],
-        "levels": [round(float(x), 4) for x in lv],
-        "values": [float(x) for x in vv],
+        "levels": [round(x, 4) for x in lv],
+        "values": list(vv),
     }
-    return out
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -246,12 +310,12 @@ def summarize_size(levels: Sequence[float], values: Sequence[float]) -> Optional
 # ---------------------------------------------------------------------------------------------------------
 
 @lru_cache(maxsize=4096)
-def _day(d: str) -> datetime:
-    return datetime.strptime(d, "%Y-%m-%d")
+def _ordinal(d: str) -> int:
+    return date.fromisoformat(d).toordinal()
 
 
 def week_index(d: str, origin: str) -> int:
-    return round((_day(d) - _day(origin)).days / 7)
+    return round((_ordinal(d) - _ordinal(origin)) / 7)
 
 
 def score_timing(timing: Dict[str, Any], peak_dates: Sequence[str]) -> Optional[Dict[str, Any]]:
@@ -266,19 +330,26 @@ def score_timing(timing: Dict[str, Any], peak_dates: Sequence[str]) -> Optional[
     if not timing or not peak_dates:
         return None
     ds, ps = timing["dates"], timing["probs"]
-    obs = sorted(peak_dates)[0]
+    obs = min(peak_dates)
     origin = ds[0]
+    origin_ord = _ordinal(origin)
+    obs_ord = _ordinal(obs)
     # Weeks on a regular grid, so a missing candidate week counts as zero probability (not as no week)
-    all_weeks = sorted(set(ds) | {obs})
-    grid = [week_index(d, origin) for d in all_weeks]
-    lo, hi = min(grid), max(grid)
-    prob = np.zeros(hi - lo + 1)
-    for d, p in zip(ds, ps):
-        prob[week_index(d, origin) - lo] += p
-    obs_i = week_index(obs, origin) - lo
-    cdf = np.cumsum(prob)
-    truth_cdf = (np.arange(len(prob)) >= obs_i).astype(float)
-    rps = float(np.sum((cdf - truth_cdf) ** 2))
+    obs_idx_raw = round((obs_ord - origin_ord) / 7)
+    w_indices = [round((_ordinal(d) - origin_ord) / 7) for d in ds]
+    lo = min(min(w_indices), obs_idx_raw)
+    hi = max(max(w_indices), obs_idx_raw)
+    size = hi - lo + 1
+    prob = [0.0] * size
+    for wi, p in zip(w_indices, ps):
+        prob[wi - lo] += p
+    obs_i = obs_idx_raw - lo
+    cdf = 0.0
+    rps = 0.0
+    for i, p in enumerate(prob):
+        cdf += p
+        diff = cdf - (1.0 if i >= obs_i else 0.0)
+        rps += diff * diff
 
     tied = set(peak_dates)
     p_obs = float(sum(p for d, p in zip(ds, ps) if d in tied))
@@ -286,7 +357,7 @@ def score_timing(timing: Dict[str, Any], peak_dates: Sequence[str]) -> Optional[
         "log_score": float(-math.log(max(p_obs, LOG_SCORE_FLOOR))),
         "p_observed": round(p_obs, 4),
         "rps": rps,
-        "week_error": week_index(timing["median"], obs),
+        "week_error": round((_ordinal(timing["median"]) - obs_ord) / 7),
         "in50": timing["i50"][0] <= obs <= timing["i50"][1],
         "in90": timing["i90"][0] <= obs <= timing["i90"][1],
     }
@@ -296,10 +367,13 @@ def score_size(size: Dict[str, Any], observed: float) -> Optional[Dict[str, Any]
     """WIS (mean pinball loss, identical to the leaderboard's) plus median error and interval hits."""
     if not size or observed is None:
         return None
-    lv = np.array(size["levels"])
-    vv = np.array(size["values"])
+    lv = size["levels"]
+    vv = size["values"]
+    n = len(lv)
+    if n == 0:
+        return None
     y = float(observed)
-    wis = float(np.mean(2.0 * ((y < vv).astype(float) - lv) * (vv - y)))
+    wis = sum(2.0 * ((1.0 if y < v else 0.0) - l) * (v - y) for l, v in zip(lv, vv)) / n
     med = size["median"]
     i50, i90 = size["i50"], size["i90"]
     return {

@@ -13,7 +13,7 @@ import { seriesColor } from "../../chart/layout.js";
 import { slotOf, isCharted } from "../../features/selection.js";
 import { TILES, COLUMNS, classifyHubGeo } from "../../geo/picker_geo.js";
 import { EU_GRID_PROPORTIONED, EU_TILES_PROPORTIONED, EU_TILES_PROPORTIONED_UK_SPLIT } from "../../geo/eu_tiles.js";
-import { poolWeeks, poolSize } from "./pool.js";
+import { poolWeeks, poolSize, formatSkillCount } from "./pool.js";
 import { slideText } from "../../ui/controls.js";
 import {
   h, on, linkStyle, frame, fragment, setLine, getJson, query, isAbort, sequential, diverging, inkOn, resetColors, places, fitLabels,
@@ -660,7 +660,7 @@ export function mount(el, ctx) {
   function renderSkill() {
     if (!resp?.available || !shown.length) { skillWrap.replaceChildren(); return; }
     const pct = (v) => (fin(v) ? `${Math.round(v * 100)}%` : "–");
-    const num = (v, cls) => h("td", { class: ["num", cls] }, v);
+    const num = (v, cls, title = null) => h("td", { class: ["num", cls], title }, v);
     const name = (id) => { const c = seriesOf(id); return h("span", { class: "v-name", style: c ? { "--c": c } : null, title: manifest.label(id) }, h("i"), manifest.label(id, shown)); };
     const sk = resp.skill;
     if (!sk?.final) { skillWrap.replaceChildren(h("p", { class: "v-note" }, `Not final yet · scored after ${fmtLong(T(sk?.window_end || resp.window[1]))}`)); return; }
@@ -670,10 +670,12 @@ export function mount(el, ctx) {
     const best = (k) => Math.min(...list.map((m) => m[k]).filter(fin));
     const B = { rps: best("rps"), log_score: best("log_score"), abs_week_error: best("abs_week_error"), size_wis_pct: best("size_wis_pct") };
     const cell = (m, k, d) => num(fin(m[k]) ? m[k].toFixed(d) : "–", m[k] === B[k] ? "lead" : null);
+    const countCell = (m) => { const c = formatSkillCount(m); return num(c.text, "quiet", c.title); };
     skillWrap.replaceChildren(h("table", { class: "v-table" },
-      h("thead", null, h("tr", null, ["Model", "N", "RPS", "Log", "|Δ| wks", "Hit 50/90", "WIS %", "|Err|", "Cov 50/90"].map((x) => h("th", null, x)))),
+      h("thead", null, h("tr", null, ["Model", "N", "RPS", "Log", "|Δ| wks", "Hit 50/90", "WIS %", "|Err|", "Cov 50/90"].map((x) =>
+        h("th", x === "N" ? { title: "Scored peak forecasts (timing / size when counts differ)" } : null, x)))),
       h("tbody", null, list.map((m) => h("tr", null, h("td", null, name(m.model_id)),
-        num(String(m.n_timing || m.n_size || 0), "quiet"), cell(m, "rps", 2), cell(m, "log_score", 2), cell(m, "abs_week_error", 1),
+        countCell(m), cell(m, "rps", 2), cell(m, "log_score", 2), cell(m, "abs_week_error", 1),
         num(`${pct(m.timing_in50)} / ${pct(m.timing_in90)}`, "quiet"), cell(m, "size_wis_pct", 1),
         num(fin(m.size_abs_pct_error) ? `${Math.round(m.size_abs_pct_error)}%` : "–"),
         num(`${pct(m.size_in50)} / ${pct(m.size_in90)}`, "quiet"))))),

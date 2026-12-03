@@ -61,3 +61,16 @@ export function poolSize(sizes) {
   };
   return { median: median(list.map((s) => s.median)), i50: pair("i50"), i90: pair("i90") };
 }
+
+/**
+ * Format the scored forecast count cell for the Peaks Season Skill table.
+ * Shows "nt / ns" with a clarifying tooltip when timing and size counts differ (e.g. "0 / 28" for size-only models).
+ * @param {{ n_timing?: number, n_size?: number } | null | undefined} m
+ * @returns {{ text: string, title: string | null }}
+ */
+export function formatSkillCount(m) {
+  const nt = Number(m?.n_timing) || 0;
+  const ns = Number(m?.n_size) || 0;
+  if (nt === ns) return { text: String(nt), title: null };
+  return { text: `${nt} / ${ns}`, title: `Peak week timing: ${nt} · Peak size: ${ns}` };
+}

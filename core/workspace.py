@@ -619,6 +619,8 @@ class HubContext:
         self.loader.invalidate_inventory()
         self.loader.ensemble_mgr.clear_cached_forecasts()
         self.eval_engine.clear_cache()
+        if hasattr(self.loader, "peaks") and hasattr(self.loader.peaks, "clear_cache"):
+            self.loader.peaks.clear_cache()
         prescore = getattr(self.eval_engine, "prescore", None)
         if prescore is not None:
             if clear_disk_scores:
@@ -641,6 +643,11 @@ class HubContext:
             pass
         try:
             self.eval_engine.clear_cache()
+        except Exception:
+            pass
+        try:
+            if hasattr(self.loader, "peaks") and hasattr(self.loader.peaks, "clear_cache"):
+                self.loader.peaks.clear_cache()
         except Exception:
             pass
         prescore = getattr(self.eval_engine, "prescore", None)
