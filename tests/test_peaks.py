@@ -1,6 +1,7 @@
 """Unit tests for peak math (`core/peaks.py`) and PeakService caching/scoring (`core/peak_data.py`)."""
 
 from datetime import date, timedelta
+import json
 import math
 import os
 from pathlib import Path
@@ -338,6 +339,119 @@ class TestPeakService(unittest.TestCase):
         self.assertEqual(r1["models"][0]["timing"]["median"], "2025-12-27")
         self.assertEqual(r2["models"][0]["size"]["median"], 99999.0)
         self.assertEqual(r2["models"][0]["timing"]["median"], "2026-01-17")
+
+    def test_peak_only_remote_manifest_model_supported_end_to_end(self):
+        hub = _build_peak_hub(self.tmp, include_timing_on_b=True)
+        # Create a synced remote-hub-style peak-only model (peak-output/*.parquet only, no weekly files)
+        pk_rel = "peak-output/peaks-only-model/2025-12-06-peaks-only-model.parquet"
+        pk_file = hub / pk_rel
+        pk_file.parent.mkdir(parents=True)
+        d0 = date(2025, 10, 4)
+        cand_dates = [(d0 + timedelta(days=7 * w)).isoformat() for w in range(25)]
+        pk_rows = []
+        for loc, base_val in (("US", 40000.0), ("01", 800.0), ("06", 5000.0)):
+            for q in (0.25, 0.5, 0.75):
+                pk_rows.append({
+                    "reference_date": "2025-12-06",
+                    "location": loc,
+                    "target": "peak inc flu hosp",
+                    "output_type": "quantile",
+                    "output_type_id": str(q),
+                    "value": base_val * (0.8 + 0.4 * q),
+                })
+            for idx, cw in enumerate(cand_dates):
+                pk_rows.append({
+                    "reference_date": "2025-12-06",
+                    "location": loc,
+                    "target": "peak week inc flu hosp",
+                    "output_type": "pmf",
+                    "output_type_id": cw,
+                    "value": 1.0 if idx == 13 else 0.0,
+                })
+        pl.DataFrame(pk_rows).write_parquet(pk_file)
+
+        # Write standalone remote manifest.json with both weekly+peak and peak-only entries
+        weekly_pq_rel = "model-output/model-a/2025-12-06-model-a.parquet"
+        (hub / weekly_pq_rel).parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame([
+            {"reference_date": "2025-12-06", "target": "wk inc flu hosp", "horizon": 0, "target_end_date": "2025-12-06",
+             "location": "US", "output_type": "quantile", "output_type_id": 0.5, "value": 30000.0},
+        ]).write_parquet(hub / weekly_pq_rel)
+        pk_a_rel = "peak-output/model-a/2025-12-06-model-a.parquet"
+        (hub / pk_a_rel).parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(pk_rows).write_parquet(hub / pk_a_rel)
+
+        man = {
+            "seasons": ["2025-2026"],
+            "files": {
+                "model-a/2025-12-06": {
+                    "model": "model-a",
+                    "reference_date": "2025-12-06",
+                    "path": weekly_pq_rel,
+                    "samples_path": "",
+                    "pmf_path": "",
+                    "peak_path": pk_a_rel,
+                    "targets": ["wk inc flu hosp"],
+                    "output_types": ["quantile", "pmf"],
+                    "peak_targets": ["peak inc flu hosp", "peak week inc flu hosp"],
+                },
+                "peaks-only-model/2025-12-06": {
+                    "model": "peaks-only-model",
+                    "reference_date": "2025-12-06",
+                    "path": "",
+                    "samples_path": "",
+                    "pmf_path": "",
+                    "peak_path": pk_rel,
+                    "targets": [],
+                    "output_types": ["quantile", "pmf"],
+                    "peak_targets": ["peak inc flu hosp", "peak week inc flu hosp"],
+                },
+            },
+        }
+        (hub / "manifest.json").write_text(json.dumps(man))
+
+        mgr = HubManager(data_dir=hub, mode="local", cli_hubs=[hub], include_enclosing=False)
+        ctx = mgr.get_context(None)
+        ctx.loader.include_remote = False
+        models = ctx.loader.scan_models(force_refresh=True)
+
+        self.assertIn("peaks-only-model", models)
+        po = models["peaks-only-model"]
+        self.assertEqual(po["targets"], [])
+        self.assertEqual(po["peak_targets"], ["peak inc flu hosp", "peak week inc flu hosp"])
+        self.assertEqual(po["seasons"], ["2025-2026"])
+
+        next_man = ctx.next_data.manifest()
+        next_po = next(m for m in next_man["models"] if m["id"] == "peaks-only-model")
+        self.assertEqual(next_po["targets"], [])
+        self.assertEqual(next_po["peak_targets"], ["peak inc flu hosp", "peak week inc flu hosp"])
+
+        # Weekly prescore & evaluation skip peak-only model cleanly
+        oracle = ctx.loader.get_oracle(as_polars=True)
+        prescored = ctx.loader.prescore.get_model_task_scores("wk inc flu hosp", ["peaks-only-model"], models, oracle, non_negative=True)
+        self.assertEqual(prescored, {})
+        from viz.core.evaluation import EvaluationParams
+        ev = ctx.eval_engine.evaluate(EvaluationParams(models=["model-a", "peaks-only-model"], location="US", season="2025-2026"))
+        by_ev = {r["model_id"]: r for r in ev.rankings}
+        self.assertFalse(by_ev["peaks-only-model"]["has_data_in_scope"])
+
+        # PeakService scores peak-only model normally
+        pv = ctx.loader.peaks.season_view("wk inc flu hosp", "US", "2025-12-06", ["model-a", "peaks-only-model"], skill_scope="states")
+        by_pk = {m["model_id"]: m for m in pv["skill"]["models"]}
+        self.assertIn("peaks-only-model", by_pk)
+        self.assertEqual(by_pk["peaks-only-model"]["n_timing"], 2)
+        self.assertIsNotNone(by_pk["peaks-only-model"]["rps"])
+        self.assertAlmostEqual(by_pk["peaks-only-model"]["rps"], by_pk["model-a"]["rps"])
+
+        # Model details inspect peak-output/ and avoid falling back to weekly default target
+        det = ctx.loader.get_model_details("peaks-only-model")
+        self.assertIsNotNone(det)
+        self.assertEqual(det["specs"]["targets"], [])
+        self.assertEqual(det["specs"]["horizons"], [])
+        self.assertEqual(det["specs"]["peak_targets"], ["peak inc flu hosp", "peak week inc flu hosp"])
+        self.assertEqual(det["specs"]["peak_rounds"], 1)
+        self.assertGreater(det["specs"]["total_disk_bytes"], 0)
+        self.assertEqual(det["specs"]["total_predictions_est"], 0)
 
 
 if __name__ == "__main__":

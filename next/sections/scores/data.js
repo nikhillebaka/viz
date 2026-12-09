@@ -4,7 +4,11 @@ import { apiUrl, getActiveHub, hubFetch, registerCacheClear } from "../../lib/ap
 
 const LIMIT = 50;
 const caches = { metrics: new Map(), details: new Map(), curves: new Map(), places: new Map() };
-registerCacheClear(() => Object.values(caches).forEach((m) => m.clear()));
+const rankingInflight = new Map();
+registerCacheClear(() => {
+  Object.values(caches).forEach((m) => m.clear());
+  rankingInflight.clear();
+});
 const sk = (key) => `${getActiveHub() || ""}\n${key}`;
 
 function remember(map, key, value) {
@@ -70,6 +74,28 @@ export function loadQuick(query) {
 
 /** True when the metrics for this request are already here (no loading state needed). */
 export const hasMetrics = (query, full = null) => [query, full].filter(Boolean).every((q) => caches.metrics.has(sk(q)));
+
+/** Return cached metrics response synchronously when available, else null. */
+export const peekMetrics = (query) => caches.metrics.get(sk(query)) ?? null;
+
+/**
+ * Fetch metrics for ranking without aborting the Scores section's active `loadMetrics` request.
+ * Coalesces concurrent requests for the same query and stores results in the shared metrics cache.
+ * @param {string} query
+ * @returns {Promise<object>}
+ */
+export function loadRankingMetrics(query) {
+  const key = sk(query);
+  if (caches.metrics.has(key)) return Promise.resolve(caches.metrics.get(key));
+  let p = rankingInflight.get(key);
+  if (!p) {
+    p = getJson(`/api/next/metrics?${query}`)
+      .then((j) => remember(caches.metrics, key, j))
+      .finally(() => { rankingInflight.delete(key); });
+    rankingInflight.set(key, p);
+  }
+  return p;
+}
 
 /** @returns {Promise<object>} /api/model-details for one model */
 export const loadDetails = (id) => cached(caches.details, sk(id), `/api/model-details?model=${encodeURIComponent(id)}`);

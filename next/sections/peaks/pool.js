@@ -74,3 +74,24 @@ export function formatSkillCount(m) {
   if (nt === ns) return { text: String(nt), title: null };
   return { text: `${nt} / ${ns}`, title: `Peak week timing: ${nt} · Peak size: ${ns}` };
 }
+
+/**
+ * Derive matching companion peak target names for a weekly target (mirrors `core/peaks.py`).
+ * @param {string} baseTarget
+ * @returns {string[]}
+ */
+export function peakTargetsFor(baseTarget) {
+  const t = String(baseTarget || "").trim();
+  if (!t || /^peak\s/i.test(t)) return [];
+  const suffix = /^wk\s+/i.test(t) ? t.slice(3) : t;
+  return [`peak ${suffix}`, `peak week ${suffix}`];
+}
+
+/**
+ * True when a model submits only season peak forecasts and no weekly/step-ahead targets.
+ * @param {object | null | undefined} m
+ * @returns {boolean}
+ */
+export function isPeakOnlyModel(m) {
+  return !(m?.targets?.length) && !!(m?.peak_targets?.length);
+}

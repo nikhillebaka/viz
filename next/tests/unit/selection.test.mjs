@@ -109,3 +109,22 @@ test("restoring from the URL", () => {
   assert.deepEqual(slots(back), slots(t));
   assert.deepEqual(back.selected, t.selected);
 });
+
+test("selectWithCharted unions selection and charts top ranked models while preserving kept slots", () => {
+  const s0 = S.create({ selected: ["a", "b", "c"], baseline: true }); // a->0, b->1, c->2
+  const s1 = S.selectWithCharted(s0, ["a", "b", "c", "d", "e", "f", "g"], ["e", "b", "f", "a", "g", "d"]);
+  assert.deepEqual(s1.selected, ["a", "b", "c", "d", "e", "f", "g"]);
+  assert.equal(s1.baseline, true);
+  // Kept models ("b", "a") keep slots 1 and 0; new models ("e", "f", "g") get lowest free slots 2, 3, 4; 6th ("d") capped
+  assert.deepEqual(slots(s1), { b: 1, a: 0, e: 2, f: 3, g: 4 });
+  assert.equal(s1.charted.length, 5);
+
+  // Clicking again with same order is a no-op returning the same frozen object
+  assert.equal(S.selectWithCharted(s1, ["a", "b", "c", "d", "e", "f", "g"], ["e", "b", "f", "a", "g"]), s1);
+
+  // If a kept model had been explicitly taken off previously, charting it removes it from `taken`
+  const takenSel = S.unchart(s0, "c");
+  const s2 = S.selectWithCharted(takenSel, ["a", "b", "c", "d"], ["c", "d", "a"]);
+  assert.deepEqual(s2.taken, []);
+  assert.equal(S.isCharted(s2, "c"), true);
+});

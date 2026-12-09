@@ -330,6 +330,7 @@ class NextData:
                 "has_metadata": meta["has_metadata"],
                 "seasons": info.get("seasons") or [],
                 "targets": info.get("targets") or [],
+                "peak_targets": info.get("peak_targets") or [],
                 "output_types": info.get("output_types") or ["quantile"],
                 "has_samples": bool(info.get("has_samples", False)),
                 "has_pmf": bool(info.get("has_pmf", False)),

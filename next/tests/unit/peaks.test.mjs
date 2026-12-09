@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { weekQuantile, poolWeeks, poolSize, formatSkillCount } from "../../sections/peaks/pool.js";
+import { weekQuantile, poolWeeks, poolSize, formatSkillCount, peakTargetsFor, isPeakOnlyModel } from "../../sections/peaks/pool.js";
 
 test("week quantile: first week reaching p of the total", () => {
   const d = ["a", "b", "c", "d"];
@@ -49,4 +49,15 @@ test("formatSkillCount displays a single N when timing and size counts match, an
     text: "10 / 0",
     title: "Peak week timing: 10 · Peak size: 0",
   });
+});
+
+test("peakTargetsFor and isPeakOnlyModel match companion peak targets cleanly", () => {
+  assert.deepEqual(peakTargetsFor("wk inc flu hosp"), ["peak inc flu hosp", "peak week inc flu hosp"]);
+  assert.deepEqual(peakTargetsFor("peak inc flu hosp"), []);
+  assert.deepEqual(peakTargetsFor(""), []);
+
+  assert.equal(isPeakOnlyModel({ targets: [], peak_targets: ["peak inc flu hosp"] }), true);
+  assert.equal(isPeakOnlyModel({ targets: ["wk inc flu hosp"], peak_targets: ["peak inc flu hosp"] }), false);
+  assert.equal(isPeakOnlyModel({ targets: [], peak_targets: [] }), false);
+  assert.equal(isPeakOnlyModel(null), false);
 });

@@ -528,15 +528,17 @@ export class FanChart {
   #absent(ids) {
     if (!ids.length) return null;
     const M = this.ctx.manifest, fan = this.fan;
-    let season = 0, target = 0, place = 0;
+    let season = 0, peakOnly = 0, target = 0, place = 0;
     for (const id of ids) {
       const m = M.modelById.get(id);
       if (!m?.seasons?.includes(fan.season)) season++;
+      else if (!m.targets?.length && m.peak_targets?.length) peakOnly++;
       else if (m.targets?.length && !m.targets.includes(fan.target)) target++;
       else place++;
     }
     return [
       season && `${season} not in ${M.seasonById.get(fan.season)?.label ?? fan.season}`,
+      peakOnly && `${peakOnly} peaks only`,
       target && `${target} not for ${M.targetById.get(fan.target)?.short ?? fan.target}`,
       place && `${place} not in ${M.locationById.get(fan.location)?.name ?? fan.location}`,
     ].filter(Boolean).join(" · ");

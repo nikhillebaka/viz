@@ -104,7 +104,7 @@ export function defaults(manifest, sel) {
   let picks = (manifest.recommended || []).filter((id) => id !== base && manifest.modelById.has(id)).slice(0, 3);
   if (!picks.length && Array.isArray(manifest.models)) {
     picks = manifest.models
-      .filter((m) => m?.id && m.id !== base && !m.baseline && (!target || !Array.isArray(m.targets) || !m.targets.length || m.targets.includes(target)))
+      .filter((m) => m?.id && m.id !== base && !m.baseline && !( !(m.targets?.length) && m.peak_targets?.length ) && (!target || !Array.isArray(m.targets) || !m.targets.length || m.targets.includes(target)))
       .sort((a, b) => (b.designated ? 1 : 0) - (a.designated ? 1 : 0) || String(b.last || "").localeCompare(String(a.last || "")) || String(a.id).localeCompare(String(b.id)))
       .slice(0, 3)
       .map((m) => m.id);

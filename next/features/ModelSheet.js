@@ -386,7 +386,12 @@ function build(body, ctx) {
         ["Data inputs", md.data_inputs],
         ["Seasons", (d.active_seasons || m.seasons || []).map((x) => manifest.seasonById.get(x)?.label || x).join(", ")],
         ["Forecasting", d.first_date && d.last_date ? `${fmtDay(parseIso(d.first_date))} – ${fmtDay(parseIso(d.last_date))}` : null],
-        ["Targets", (specs.targets || m.targets || []).map((t) => manifest.targetById.get(t)?.short || t).join(", ")],
+        ["Targets", (() => {
+          const wt = specs.targets?.length ? specs.targets : (m.targets?.length ? m.targets : []);
+          const pt = specs.peak_targets?.length ? specs.peak_targets : (m.peak_targets?.length ? m.peak_targets : []);
+          if (!wt.length && pt.length) return `Peaks only (${pt.join(", ")})`;
+          return wt.map((t) => manifest.targetById.get(t)?.short || t).join(", ");
+        })()],
       ]),
       links.length ? h("p", { class: "ms-links" }, links.map((u) => h("a", { class: "c-link", href: u, target: "_blank", rel: "noopener noreferrer" }, u.replace(/^https?:\/\//, "").replace(/\/$/, "")))) : null);
 

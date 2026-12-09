@@ -852,7 +852,7 @@ class SandboxDataLoader:
                 pk = peak_info.setdefault(f["model"], {"targets": set(), "dates": set()})
                 pk["targets"].update(f["peak_targets"])
                 pk["dates"].add(f["reference_date"])
-            if not (f.get("path") or f.get("samples_path") or f.get("pmf_path")):
+            if not (f.get("path") or f.get("samples_path") or f.get("pmf_path") or f.get("peak_path")):
                 continue
             pm = per_model.setdefault(
                 f["model"],
@@ -4295,10 +4295,20 @@ class SandboxDataLoader:
         else:
             if m_info.get("source") == "hub":
                 m_dir = Path(m_info["path"])
+                pk_dir = self.remote_store.peak_dir(m_info["hub"], m_info["display_name"])
             else:
                 m_dir = (self.local_output_dir if is_local else self.model_output_dir) / raw_id
+                pk_dir = None if is_local else (self.base_dir / "peak-output" / raw_id)
             if m_dir.exists() and m_dir.is_dir():
                 for f in m_dir.iterdir():
+                    if f.is_file() and (f.suffix == ".csv" or f.suffix == ".parquet"):
+                        total_files += 1
+                        try:
+                            total_disk_bytes += f.stat().st_size
+                        except Exception:
+                            pass
+            if total_files == 0 and pk_dir is not None and pk_dir.exists() and pk_dir.is_dir():
+                for f in pk_dir.iterdir():
                     if f.is_file() and (f.suffix == ".csv" or f.suffix == ".parquet"):
                         total_files += 1
                         try:
@@ -4317,10 +4327,16 @@ class SandboxDataLoader:
 
         locs = self.get_locations()
         loc_count = len(locs) if locs else 53
-        m_targets = m_info.get("targets") or [self.config.get_default_target()]
-        t_meta = self.config.get_target_metadata(m_targets[0])
-        h_meta = t_meta.get("horizons") or {}
-        horizons = sorted(set((h_meta.get("required") or []) + (h_meta.get("optional") or []))) or [0, 1, 2, 3]
+        raw_targets = m_info.get("targets")
+        is_peak_only = not raw_targets and bool(m_info.get("peak_targets"))
+        if is_peak_only:
+            m_targets = []
+            horizons = []
+        else:
+            m_targets = raw_targets or [self.config.get_default_target()]
+            t_meta = self.config.get_target_metadata(m_targets[0])
+            h_meta = t_meta.get("horizons") or {}
+            horizons = sorted(set((h_meta.get("required") or []) + (h_meta.get("optional") or []))) or [0, 1, 2, 3]
 
         specs = {
             "horizons": horizons,
@@ -4332,11 +4348,11 @@ class SandboxDataLoader:
             "total_files": total_files if total_files > 0 else len(dates),
             "total_disk_bytes": total_disk_bytes,
             "total_disk_human": total_disk_human,
-            "total_predictions_est": len(dates) * loc_count * len(horizons) * 23,
+            "total_predictions_est": 0 if is_peak_only else len(dates) * loc_count * len(horizons) * 23,
         }
         # Season peak forecasts submitted alongside the weekly targets (kept in a separate table)
         if not m_info.get("is_synthetic"):
-            if m_info.get("source") in ("hub", "uploaded"):
+            if "peak_targets" in m_info:
                 peak_targets, peak_dates = m_info.get("peak_targets", []), m_info.get("peak_dates", [])
             else:
                 base = self.config.get_default_target()

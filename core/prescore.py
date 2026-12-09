@@ -198,6 +198,8 @@ class PreScoreStore:
             if ots and "quantile" not in ots and "sample" not in ots and not info.get("from_samples"):
                 return False
             tgts = info.get("targets") or []
+            if not tgts and info.get("peak_targets"):
+                return False
             if tgts and target not in tgts:
                 return False
             return True

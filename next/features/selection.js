@@ -108,6 +108,41 @@ export function setMany(sel, ids, on) {
 }
 
 /**
+ * Selects all `ids` (preserving existing selection order and appending new ones) and sets `charted` to
+ * `chartedIds` (capped at MAX), preserving existing color slots for kept models and assigning lowest
+ * free slots to new ones.
+ * @param {object} sel @param {Iterable<string>} ids @param {Iterable<string>} chartedIds @returns {object}
+ */
+export function selectWithCharted(sel, ids, chartedIds) {
+  const addIds = [];
+  const seenAdd = new Set(sel.selected);
+  for (const id of ids) {
+    if (id && !seenAdd.has(id)) { seenAdd.add(id); addIds.push(id); }
+  }
+  const selected = addIds.length ? [...sel.selected, ...addIds] : sel.selected;
+  const selSet = new Set(selected);
+  const wantCharted = [];
+  for (const id of chartedIds) {
+    if (id && selSet.has(id) && !wantCharted.includes(id) && wantCharted.length < MAX) wantCharted.push(id);
+  }
+  const wantSet = new Set(wantCharted);
+  const prevSlots = new Map(sel.charted.map((c) => [c.id, c.slot]));
+  const kept = sel.charted.filter((c) => wantSet.has(c.id));
+  const charted = kept.map((c, i) => ({ id: c.id, slot: c.slot, seq: i }));
+  for (const id of wantCharted) {
+    if (!prevSlots.has(id)) charted.push({ id, slot: freeSlot(charted), seq: charted.length });
+  }
+  const taken = sel.taken.filter((id) => selSet.has(id) && !wantCharted.includes(id));
+  const sameSel = selected === sel.selected
+    || (selected.length === sel.selected.length && selected.every((x, i) => x === sel.selected[i]));
+  const sameChart = charted.length === sel.charted.length
+    && charted.every((c, i) => c.id === sel.charted[i].id && c.slot === sel.charted[i].slot && c.seq === sel.charted[i].seq);
+  const sameTaken = taken.length === sel.taken.length && taken.every((x, i) => x === sel.taken[i]);
+  if (sameSel && sameChart && sameTaken) return sel;
+  return freeze({ ...sel, selected, charted, taken });
+}
+
+/**
  * Charts id (selecting it if needed). With MAX charted, the one charted longest comes off and id takes
  * its slot.
  * @param {object} sel @param {string} id @returns {object}

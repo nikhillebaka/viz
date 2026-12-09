@@ -16,10 +16,14 @@
 import { h, on, tokenNum } from "../lib/dom.js";
 import { openPopover, revealInList } from "../ui/floating.js";
 import { icon, slideText } from "../ui/controls.js";
-import { registerCacheClear } from "../lib/api.js";
+import { registerCacheClear, getActiveHub } from "../lib/api.js";
 import { toIso } from "../lib/scale.js";
 import { fmtDay } from "../lib/format.js";
 import * as S from "./selection.js";
+import { scopeOf, targetHorizons } from "../sections/scope.js";
+import { metricsRequest } from "../sections/scores/model.js";
+import { peekMetrics, loadRankingMetrics, loadDetails } from "../sections/scores/data.js";
+import { peakTargetsFor, isPeakOnlyModel } from "../sections/peaks/pool.js";
 
 /** Three or more of one team and family (from one source) make a line. */
 export const LINE_MIN = 3;
@@ -90,7 +94,16 @@ export function catalog(manifest, target) {
   if (c) return c;
 
   const targetBaseline = manifest.baselineFor?.(target) ?? manifest.baseline;
-  const listed = (manifest.models || []).filter((m) => m.id !== targetBaseline && (!m.targets?.length || m.targets.includes(target)));
+  const peakComp = new Set(peakTargetsFor(target).map((x) => x.toLowerCase()));
+  const listed = (manifest.models || []).filter((m) => {
+    if (m.id === targetBaseline) return false;
+    if (m.targets?.includes(target)) return true;
+    if (!m.targets?.length) {
+      if (!m.peak_targets?.length) return true;
+      return m.peak_targets.some((pt) => peakComp.has(String(pt).toLowerCase()));
+    }
+    return false;
+  });
   const ids = listed.map((m) => m.id);
   const labels = new Map(ids.map((id) => [id, manifest.label(id, ids)]));
   const facets = new Map(listed.map((m) => [m.id, facetsOf(manifest, m)]));
@@ -98,7 +111,12 @@ export function catalog(manifest, target) {
   const famN = new Map();
   for (const f of facets.values()) famN.set(f.family[0], (famN.get(f.family[0]) || 0) + 1);
   for (const f of facets.values()) if (famN.get(f.family[0]) < 2 && f.family[0] !== LAST) f.family = [OTHER];
-  const hay = new Map(listed.map((m) => [m.id, lower([labels.get(m.id), m.id, m.team, m.team_name, m.family, manifest.sourceLabel(m), KIND[m.kind], ...(m.inputs || [])].filter(Boolean).join("\n"))]));
+  const hay = new Map(listed.map((m) => [m.id, lower([
+    labels.get(m.id), m.id, m.team, m.team_name, m.family, manifest.sourceLabel(m), KIND[m.kind],
+    ...(m.inputs || []),
+    m.peak_targets?.length ? "peaks" : "",
+    isPeakOnlyModel(m) ? "peaks only" : "",
+  ].filter(Boolean).join("\n"))]));
   // every value of every filter, most models first ("Not stated" and the like last)
   const values = {};
   for (const { key } of RAIL) {
@@ -300,6 +318,7 @@ export function browse(manifest, { target, season, query = "", sel = null, set =
 export function rowLine(m) {
   const bits = [];
   bits.push(m.name || [m.team, m.family].filter(Boolean).join(" · ") || m.id);
+  if (isPeakOnlyModel(m)) bits.push("Peaks only");
   if (m.kind === "ensemble" && !/ensemble/i.test(bits[0])) bits.push("ensemble");
   return bits.join(" · ");
 }
@@ -318,6 +337,99 @@ export function designatedMarks(manifest) {
   s = new Set([...teams.values()].filter((t) => t.no > 0).flatMap((t) => t.yes));
   marks.set(manifest, s);
   return s;
+}
+
+const finiteScore = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/**
+ * Pick up to `max` models from `candidateIds` to chart in color when clicking Select all:
+ * ranks scored models best-first according to active scale (`relative_wis_log` / `wis_log` when `"log"`,
+ * else `relative_wis` / `wis`, or categorical `relative_wis` / `rps` / `log_score`), then falls back for
+ * unscored models to non-peak-only -> active-in-round -> recommended -> designated -> candidate order.
+ * @param {Iterable<string>} candidateIds
+ * @param {object | null | undefined} resp /api/next/metrics response
+ * @param {{ scale?: "natural" | "log", baseline?: string | null, manifest?: object | null,
+ *           round?: { has(id: string): boolean } | null, existingCharted?: string[], max?: number,
+ *           preferExistingOnShortPool?: boolean }} [o]
+ * @returns {string[]}
+ */
+export function rankTopCharted(candidateIds, resp, {
+  scale = "natural",
+  baseline = null,
+  manifest = null,
+  round = null,
+  existingCharted = [],
+  max = S.MAX,
+  preferExistingOnShortPool = false,
+} = {}) {
+  const uniq = [];
+  const seen = new Set();
+  for (const id of candidateIds || []) {
+    if (!id || id === baseline || seen.has(id)) continue;
+    seen.add(id);
+    uniq.push(id);
+  }
+  if (!uniq.length || max <= 0) return [];
+
+  const rankings = Array.isArray(resp?.rankings) ? resp.rankings : [];
+  const byId = new Map(rankings.map((r) => [r.model_id, r]));
+  const isCat = !!resp?.is_categorical
+    || rankings.some((r) => r.has_data_in_scope && r.wis == null && (finiteScore(r.rps) != null || finiteScore(r.log_score) != null));
+  const isLog = scale === "log";
+  const ordinal = resp?.ordinal !== false;
+
+  const scoreOf = (id) => {
+    const r = byId.get(id);
+    if (!r || !r.has_data_in_scope || !(Number(r.count) > 0)) return null;
+    if (isCat) {
+      const candidates = ordinal
+        ? [finiteScore(r.relative_wis), finiteScore(r.rps), finiteScore(r.log_score)]
+        : [finiteScore(r.relative_wis), finiteScore(r.log_score), finiteScore(r.rps)];
+      for (let tier = 0; tier < candidates.length; tier++) {
+        if (candidates[tier] != null) return { tier, val: candidates[tier] };
+      }
+      return null;
+    }
+    const candidates = isLog
+      ? [finiteScore(r.relative_wis_log), finiteScore(r.wis_log), finiteScore(r.relative_wis), finiteScore(r.wis)]
+      : [finiteScore(r.relative_wis), finiteScore(r.wis)];
+    for (let tier = 0; tier < candidates.length; tier++) {
+      if (candidates[tier] != null) return { tier, val: candidates[tier] };
+    }
+    return null;
+  };
+
+  const modelOf = (id) => manifest?.modelById?.get?.(id) || manifest?.models?.find?.((m) => m.id === id) || null;
+  const labelOf = (id) => (typeof manifest?.label === "function" ? manifest.label(id, uniq) : id);
+  const recRank = new Map((manifest?.recommended || []).map((id, i) => [id, i]));
+  const idxOf = new Map(uniq.map((id, i) => [id, i]));
+
+  const ranked = [...uniq].sort((a, b) => {
+    const sa = scoreOf(a), sb = scoreOf(b);
+    if (sa && sb) return sa.tier - sb.tier || sa.val - sb.val || collate(labelOf(a), labelOf(b));
+    if (sa !== sb) return sa ? -1 : 1;
+    const ma = modelOf(a), mb = modelOf(b);
+    const pa = isPeakOnlyModel(ma) ? 1 : 0, pb = isPeakOnlyModel(mb) ? 1 : 0;
+    if (pa !== pb) return pa - pb;
+    const ra = round?.has?.(a) ? 0 : 1, rb = round?.has?.(b) ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    const rca = recRank.has(a) ? recRank.get(a) : Infinity;
+    const rcb = recRank.has(b) ? recRank.get(b) : Infinity;
+    if (rca !== rcb) return rca - rcb;
+    const da = ma?.designated ? 0 : 1, db = mb?.designated ? 0 : 1;
+    if (da !== db) return da - db;
+    return (idxOf.get(a) ?? 0) - (idxOf.get(b) ?? 0);
+  });
+
+  const picked = ranked.slice(0, max);
+  if (preferExistingOnShortPool && uniq.length < max && picked.length < max) {
+    for (const id of existingCharted || []) {
+      if (!id || id === baseline || picked.includes(id)) continue;
+      picked.push(id);
+      if (picked.length >= max) break;
+    }
+  }
+  return picked;
 }
 
 /** "2023–24 – 2025–26", or one season. */
@@ -360,7 +472,7 @@ export function openModelPicker(anchor, ctx) {
   lastPickerHub = hubKey;
   const inset = () => tokenNum("--inset", 16);
   const seasonNow = () => manifest.seasonOf(store.get().date);
-  let season = seasonNow(), query = "", g = null, hover = null, roundKey = "", lastClicked = null, order = [];
+  let season = seasonNow(), query = "", g = null, hover = null, roundKey = "", lastClicked = null, order = [], selectAllGen = 0;
   const offs = [];
   let els = null;
   const isCompact = () => innerWidth <= 960;
@@ -486,7 +598,7 @@ export function openModelPicker(anchor, ctx) {
   function row(id, sel, r, child) {
     const m = manifest.modelById.get(id) || { id }, label = g.labels.get(id) || manifest.label(id);
     const picked = sel.selected.includes(id), slot = S.slotOf(sel, id), grey = sel.showAll && picked && slot == null;
-    const note = r.fan && !r.fan.has(id, r.di) && (m.seasons || []).includes(season) ? `no forecast ${fmtDay(r.fan.dates[r.di])}` : "";
+    const note = !isPeakOnlyModel(m) && r.fan && !r.fan.has(id, r.di) && (m.seasons || []).includes(season) ? `no forecast ${fmtDay(r.fan.dates[r.di])}` : "";
     const name = h("button", { type: "button", class: "c-row two pk-name", role: "checkbox", tabindex: "-1", "aria-checked": String(picked) },
       h("span", { class: "c-row-lead" }),
       h("span", { class: "c-row-text" },
@@ -572,7 +684,7 @@ export function openModelPicker(anchor, ctx) {
     const label = g.labels.get(id) || manifest.label(id), picked = sel.selected.includes(id), charted = S.isCharted(sel, id);
     const meth = h("div", { class: "mb-pv-method" }, details.has(id) ? details.get(id) : "");
     if (!details.has(id) && m.has_metadata) {
-      import("../sections/scores/data.js").then((x) => x.loadDetails(id)).then((d) => {
+      loadDetails(id).then((d) => {
         const t = String(d?.metadata?.methods || "").trim();
         const same = m.name && lower(t).replace(/[^a-z0-9]/g, "").startsWith(lower(m.name).replace(/[^a-z0-9]/g, "").slice(0, 24)) && t.length < m.name.length + 24;
         details.set(id, t && t !== "None" && !same ? t : "");
@@ -584,6 +696,7 @@ export function openModelPicker(anchor, ctx) {
       ["Kind", m.kind ? m.kind[0].toUpperCase() + m.kind.slice(1) : ""],
       ["Seasons", span(manifest, m.seasons)],
       ["Rounds", m.rounds ? String(m.rounds) : ""],
+      ["Forecasts", isPeakOnlyModel(m) ? "Peaks only" : ""],
       ["Source", describe(manifest, m).label || describe(manifest, m).pickerSection],
     ].filter(([, v]) => v);
     p.replaceChildren(...[
@@ -710,8 +823,45 @@ export function openModelPicker(anchor, ctx) {
       const t = e.target.closest("button");
       if (!t) return;
       const sel = store.get().sel;
-      if (t.dataset.all != null) setSel(S.setMany(sel, g.ids, true));
-      else if (t.dataset.none != null) setSel(S.setMany(sel, sel.selected, false));
+      if (t.dataset.all != null) {
+        const st = store.get();
+        const target = st.target;
+        const allSeasons = (manifest.seasons || []).map((x) => x.id);
+        const availH = targetHorizons(manifest, target);
+        const sc = scopeOf(st, manifest, availH);
+        const unionSelected = [...new Set([...sel.selected, ...g.ids])];
+        const req = metricsRequest(sc, { target, selected: unionSelected, allSeasons, availableHorizons: availH });
+        const existingCharted = [...sel.charted].sort((a, b) => a.slot - b.slot).map((c) => c.id);
+        const opts = {
+          scale: sc.scale,
+          baseline: sc.baseline,
+          manifest,
+          round: roundNow().round,
+          existingCharted,
+          preferExistingOnShortPool: g.shown < g.total,
+        };
+        const cached = peekMetrics(req.query);
+        const gen = ++selectAllGen;
+        if (cached) {
+          const top = rankTopCharted(g.ids, cached, opts);
+          setSel(S.selectWithCharted(sel, g.ids, top));
+          return;
+        }
+        const fallbackTop = rankTopCharted(g.ids, null, opts);
+        const nextSel = S.selectWithCharted(sel, g.ids, fallbackTop);
+        setSel(nextSel);
+        const hub = getActiveHub();
+        loadRankingMetrics(req.query).then((resp) => {
+          if (gen !== selectAllGen || getActiveHub() !== hub) return;
+          const cur = store.get();
+          if (cur.target !== target || cur.sel !== nextSel) return;
+          const top = rankTopCharted(g.ids, resp, opts);
+          setSel(S.selectWithCharted(nextSel, g.ids, top));
+        }).catch(() => {});
+      } else if (t.dataset.none != null) {
+        ++selectAllGen;
+        setSel(S.setMany(sel, sel.selected, false));
+      }
     });
     list.addEventListener("click", (e) => {
       const t = e.target.closest("button");
