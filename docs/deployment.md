@@ -70,6 +70,7 @@ Signed-in users can save hubs under `/data/users/<sha256(id)>/`; idle hubs are p
 | `VIZ_SYNC_INTERVAL_HOURS` | `6` | Full hub check/sync interval in hours (or set `VIZ_SYNC_INTERVAL_MINUTES`, min `3`). A hub whose sync keeps failing retries with exponential backoff (15 min, doubling, capped at this interval) |
 | `VIZ_TRUTH_SYNC_INTERVAL_MINUTES` | `5` | Fast truth-only check interval in minutes (`target-data/` only; min `2`, `0` disables) so new truth releases recompute scores without waiting for the 6h forecast sync |
 | `VIZ_BRIEFING_REFRESH_HOURS` | `6` | Briefing feed refresh interval (surveillance data refreshes on its own daily/weekly schedule) |
+| `VIZ_INDICATORS` | `1` | Indicator store: rebuilds `<VIZ_DATA_DIR>/indicators/` from briefing feeds, bundled surveillance and hub truth after each feed refresh and every 10 minutes (a no-op when inputs are unchanged; keeps 3 snapshots, a few MB); serves `/api/next/indicators/*`. `0` turns it off |
 | `VIZ_PUBLIC_HUBS` | *(all built-in)* | Optional comma-separated subset of hub IDs to auto-sync |
 | `VIZ_SYNC_SEASONS` | *(all)* | By default all available seasons sync and missing past seasons backfill automatically; set `latest` for current season + rollovers only, or a comma-separated season list |
 | `GITHUB_TOKEN` | `""` | Optional token for higher GitHub API rate limits during sync and surveillance builds |

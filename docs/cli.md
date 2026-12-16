@@ -84,3 +84,26 @@ If upstream network access is unavailable, the script automatically synthesizes 
 `setup.sh` / `setup.bat` runs `--force` once for you; re-run it whenever you want newer surveillance data. Everything in `data/surveillance/` is git-ignored and rebuilt by the script. The 2010–2023 ILINet and FluSurv-NET history it cannot recreate ships read-only in `data/seed/` and is copied into `data/surveillance/` on first run, so updates never touch tracked files.
 
 The dashboard never downloads surveillance data while serving requests: if a bundled file is missing, the affected stream is simply unavailable and the server log points to this script.
+
+## Place Tables (`rebuild_places.py`)
+
+The indicator store resolves every source's place codes against bundled tables in `core/indicators/`:
+
+- `_countries.py`: every ISO 3166-1 country, with its display name, WHO region and UN M49 regions.
+- `_admin1.tsv`: about 4,500 first-level subdivisions worldwide (states, provinces, regions), keyed by ISO 3166-2, with names in several languages. For France, Italy, Spain, the Philippines, Sri Lanka, Belgium and the UK, Natural Earth's finer units (departments, provinces, local authorities) sit under the real first level.
+- `_population.tsv`: the latest population of countries and subdivisions, keyed by the codes sources use (`fips 25`, `iso3166_2 BR-SP`, `iso3 DEU`, or a region name within a country). The first row that resolves to a place gives its population, so the order sets precedence: US Census Bureau, IBGE (Brazilian states), Eurostat (EU and EFTA regions), World Bank (countries), then Wikidata for everything else with an ISO code. Wikidata only fills gaps. The API's `per=100k` option divides counts by these populations.
+
+All are generated from public sources: ISO codes and UN regions from [datasets/country-codes](https://github.com/datasets/country-codes), WHO regions from the WHO GHO API, and names and subdivisions from Natural Earth (public domain). Regenerate them when a source changes, such as a new country code or a Natural Earth release:
+
+```bash
+# Download the sources and rewrite both tables
+./.venv/bin/python rebuild_places.py
+
+# Refresh only the populations (e.g. after a new Census or Eurostat release)
+./.venv/bin/python rebuild_places.py --only population
+
+# Write to another directory to compare first, keeping the downloads for reuse
+./.venv/bin/python rebuild_places.py --out /tmp/places --cache /tmp/places-src
+```
+
+Review the diff and run the tests before committing: the tables are data, so every change to them changes how places resolve. Corrections, and finer places for a particular source, belong in `core/indicators/places.py`, which the script never touches. The script uses only the standard library, and the server never runs it.

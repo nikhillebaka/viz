@@ -806,6 +806,14 @@ class HubManager:
         self.catalog = WorkspaceCatalog(self)
         self.briefing_feeds = BriefingFeedStore(self.data_dir)
         self.briefings = BriefingBuilder(self, self.briefing_feeds)
+        self.indicators = None
+        if os.environ.get("VIZ_INDICATORS", "1").strip().lower() not in ("0", "false", "off", "no"):
+            from viz.core.indicators.adapters import default_adapters
+            from viz.core.indicators.store import IndicatorStore
+            self.indicators = IndicatorStore(self.data_dir, default_adapters(self))
+            self.briefing_feeds.on_refreshed.append(
+                lambda: self.indicators.request_rebuild(reason="briefing feeds refreshed") if self.indicators else None
+            )
 
         if self.mode == "web":
             from viz.web.bundle import UploadRateLimiter

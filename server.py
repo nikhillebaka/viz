@@ -4,6 +4,7 @@ Built on Python standard library http.server + socketserver with zero external w
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import errno
 import gzip
 import hashlib
@@ -884,6 +885,18 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         if name == "briefing/status":
             self._send_json(mgr.briefing_feeds.get_status())
+            return
+        if name.startswith("indicators/"):
+            from viz.core.indicators import api as indicators_api
+            store = getattr(mgr, "indicators", None)
+            payload, status = indicators_api.handle(store, name[len("indicators/"):], query)
+            snap_v = payload.get("version") if isinstance(payload, dict) else None
+            etag = None
+            if status == 200 and snap_v is not None and name != "indicators/status":
+                # series rows carry age_days, so their tag also turns over with the date
+                day = datetime.date.today().isoformat() if name == "indicators/series" else ""
+                etag = self._weak_etag(f"ind|{snap_v}|{day}|{name}|{urllib.parse.urlencode(sorted((k, v) for k, vs in query.items() for v in vs))}")
+            self._send_json(payload, status=status, etag=etag)
             return
         if name == "manifest":
             req_id = self._requested_hub_id(query)
@@ -2560,6 +2573,8 @@ def run_server(
             mgr.web_scheduler.start()
     elif mgr.mode == "local" and getattr(mgr, "local_auto_updater", None) is not None:
         mgr.local_auto_updater.start()
+    if getattr(mgr, "indicators", None) is not None:
+        mgr.indicators.start_maintenance()
 
     # Warm up Parquet cache in background thread when an active hub is present
     if active_ctx is not None:

@@ -22,6 +22,12 @@ for _p in (str(_TESTS_DIR), str(_VIZ_DIR)):
 
 from core._bootstrap import ensure_viz_package  # noqa: E402
 
+# Workspaces built in tests don't start the indicator store's background builds unless a test turns
+# it on (tests/test_indicators.py does); a stray build thread would race the test's temp-dir cleanup.
+import os as _os  # noqa: E402
+
+_os.environ.setdefault("VIZ_INDICATORS", "0")
+
 APP_DIR = ensure_viz_package()
 
 SYNTH_TARGET = "wk inc flu hosp"

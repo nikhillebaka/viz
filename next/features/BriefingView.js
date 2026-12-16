@@ -1429,7 +1429,13 @@ export function mountBriefing(
       virSec.appendChild(h("div", { class: "br-subpanel" },
         h("div", { class: "br-subhead" },
           h("h3", { class: "br-h3" }, "Circulating Variants"),
-          h("span", { class: "br-scope-note" }, `Nextstrain ${cladeObj.region} · through ${formatIsoShort(cladeObj.latest_date, true)}`),
+          h("span", { class: "br-scope-note" },
+            // credit and link back: GISAID-based builds may be shown, not redistributed
+            safeHref(cladeObj.source_url)
+              ? h("a", { href: safeHref(cladeObj.source_url), target: "_blank", rel: "noopener noreferrer", class: "br-link-btn" },
+                cladeObj.provenance === "GISAID" ? "Nextstrain (GISAID data)" : "Nextstrain", " ↗")
+              : "Nextstrain",
+            ` · ${cladeObj.region} · through ${formatIsoShort(cladeObj.latest_date, true)}`),
         ),
         clades.length > 1 ? h("div", { class: "br-tabs", role: "tablist", "aria-label": "Variant lineage" },
           clades.map((c, idx) => h("button", {

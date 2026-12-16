@@ -44,11 +44,14 @@ viz/
 ├── server.py                  # Multi-hub HTTP server & /api/* + /api/next/* routing
 ├── score_cli.py               # Headless CLI scorer
 ├── rebuild_surveillance.py    # Surveillance data download / rebuild
+├── rebuild_places.py          # Regenerates the indicator store's country and subdivision tables
 ├── core/                      # Python engine
 │   ├── workspace.py           #   Multi-hub WorkspaceManager & read-only web-mode guard
 │   ├── catalog.py             #   Cross-hub catalog, globe builder, official ensemble ranking
 │   ├── briefings.py           #   Place-first editorial briefing composer
 │   ├── briefing_feeds.py      #   External surveillance/virology fetchers (CDC, ECDC ERVISS, WHO, UKHSA, Nextstrain)
+│   ├── indicators/            #   Indicator store: every observed series in one schema (registries, places,
+│   │                          #   versioned snapshots, per-series statistics, entity search, /api/next/indicators/*)
 │   ├── next_api.py            #   VZF2 fans, VZT1 trajectories, PMF, manifest, as-of APIs
 │   ├── evaluation.py          #   Evaluation engine (Quantiles, PMFs, Sample CRPS & Energy Score)
 │   ├── metrics.py             #   Vectorized scoring functions

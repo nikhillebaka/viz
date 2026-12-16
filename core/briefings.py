@@ -24,6 +24,7 @@ from viz.core.briefing_feeds import (
     US_FIPS_TO_HHS,
     WHO_NH_VACCINE_REFERENCE,
     BriefingFeedStore,
+    nextstrain_source,
 )
 from viz.core.catalog import display_model_name, rank_ensemble_candidates
 from viz.core.geo import EUROPE_REF, HHS_REGIONS, US_STATES_REF
@@ -40,6 +41,42 @@ logger = logging.getLogger("viz.briefings")
 
 def _finite(v: Any) -> bool:
     return v is not None and isinstance(v, (int, float)) and math.isfinite(float(v))
+
+
+def _weekly_points(rows: Any, n: int) -> Tuple[List[Tuple[str, float]], bool]:
+    """Return the last `n` weekly `(iso_date, value)` points of a series and whether it was sub-weekly.
+
+    Weekly (or coarser) series come back unchanged. A daily series is sampled once per week, stepping back
+    7 days from its latest date and taking the latest point inside each 7-day window, so a gap leaves a
+    missing week, not a shifted one.
+    """
+    pts: Dict[date, float] = {}
+    for raw_d, val in rows:
+        if not _finite(val):
+            continue
+        try:
+            d = date.fromisoformat(str(raw_d)[:10])
+        except ValueError:
+            continue
+        pts[d] = float(val)
+    days = sorted(pts)
+    if not days:
+        return [], False
+    gaps = sorted((b - a).days for a, b in zip(days, days[1:]))
+    if not gaps or gaps[len(gaps) // 2] >= 7:
+        return [(d.isoformat(), pts[d]) for d in days[-n:]], False
+    out: List[Tuple[str, float]] = []
+    anchor = days[-1]
+    for k in range(n):
+        hi = anchor - timedelta(days=7 * k)
+        lo = hi - timedelta(days=7)
+        idx = bisect_right(days, hi) - 1
+        if idx >= 0 and days[idx] > lo:
+            out.append((days[idx].isoformat(), pts[days[idx]]))
+        if days[0] > hi:
+            break
+    out.reverse()
+    return out, True
 
 
 def _pct_delta(cur: Optional[float], prev: Optional[float]) -> Optional[float]:
@@ -846,7 +883,7 @@ class BriefingBuilder:
                             "sites": int(r[2] or 0),
                             "is_national_agg": bool(r[3]),
                         }
-                        for r in tail.select(["week_end", "mean_wval", "sites", "is_national_agg"]).iter_rows()
+                        for r in tail.select(["week_end", "wval", "sites", "is_national_agg"]).iter_rows()
                     ]
                     if pts:
                         cur = pts[-1]
@@ -995,12 +1032,19 @@ class BriefingBuilder:
                             pl.col("inf_a").sum(),
                             pl.col("inf_b").sum(),
                             pl.col("rsv").sum(),
+                            pl.col("flu_pos_num").sum(),
+                            pl.col("flu_pos_den").sum(),
                         ])
                         .sort("week_start")
                         .tail(16)
                     )
                     geo_scope = "WHO European Region (aggregate)"
             if sub_w.height > 0:
+                # Positivity uses only the source reports that include a tested denominator (see FEED_SCHEMAS)
+                pos_by_week = {
+                    str(wk)[:10]: (num, den)
+                    for wk, num, den in sub_w.select(["week_start", "flu_pos_num", "flu_pos_den"]).iter_rows()
+                }
                 who_series = [
                     {
                         "date": str(r[0])[:10],
@@ -1016,8 +1060,8 @@ class BriefingBuilder:
                 ]
                 latest_w = next((x for x in reversed(who_series) if (x["inf_a"] + x["inf_b"]) > 0), who_series[-1])
                 spec_nb = latest_w.get("spec_processed") or 0
-                flu_pos = latest_w.get("inf_a", 0) + latest_w.get("inf_b", 0)
-                pct_pos = round((flu_pos / spec_nb) * 100.0, 2) if spec_nb > 0 else None
+                pos_num, pos_den = pos_by_week.get(latest_w["date"], (None, None))
+                pct_pos = round((pos_num / pos_den) * 100.0, 2) if pos_den and pos_num is not None else None
                 flu_subtypes = {
                     "source": "WHO RespiMart FluNet",
                     "geo_scope": geo_scope,
@@ -1034,15 +1078,17 @@ class BriefingBuilder:
             df_uk = self.feed_store.read_feed("ukhsa_resp")
             if df_uk is not None and df_uk.height > 0:
                 for (path_val,), grp in df_uk.sort("week_end").group_by(["pathogen"], maintain_order=True):
-                    tail = grp.tail(16)
-                    pts = [{"date": str(r[0])[:10], "value": round(float(r[1]), 2)} for r in tail.select(["week_end", "value"]).iter_rows()]
+                    # COVID-19 is published daily (a 7-day rolling average), the others weekly. Sample every
+                    # series weekly so the trend spans 16 weeks and the change is week over week.
+                    weekly_pts, was_daily = _weekly_points(grp.select(["week_end", "value"]).iter_rows(), 16)
+                    pts = [{"date": d, "value": round(float(v), 2)} for d, v in weekly_pts]
                     if pts:
                         cur = pts[-1]
                         prev = pts[-2] if len(pts) >= 2 else None
                         ukhsa_items.append({
                             "pathogen": str(path_val),
                             "label": {"influenza": "Influenza", "covid-19": "COVID-19", "rsv": "RSV"}.get(str(path_val), str(path_val).title()),
-                            "geo_scope": "England (UKHSA PCR testing)",
+                            "geo_scope": "England (UKHSA PCR testing, 7-day average)" if was_daily else "England (UKHSA PCR testing)",
                             "latest_date": cur["date"],
                             "latest_pct": cur["value"],
                             "pct_1wk": _pct_delta(cur["value"], prev["value"] if prev else None),
@@ -1081,10 +1127,14 @@ class BriefingBuilder:
                         for c in all_clades
                         if c in latest_map and latest_map[c] > 0.0
                     ]
+                    src = nextstrain_source(str(sub_val), clade_region)
                     clades_list.append({
                         "pathogen": str(path_val),
                         "subtype": str(sub_val),
                         "region": clade_region,
+                        # shown with a link back; GISAID-based frequencies are credited to GISAID through Nextstrain
+                        "source_url": src["url"],
+                        "provenance": src["provenance"],
                         "latest_date": latest_dt,
                         "dates": dates,
                         "clades": all_clades,
@@ -1150,8 +1200,8 @@ class BriefingBuilder:
             )
             if not sub_w.is_empty():
                 for pval, num_col, den_col, lbl in (
-                    ("flu", "inf_all", "spec_processed", "Influenza virological positivity"),
-                    ("rsv", "rsv", "rsv_processed", "RSV virological positivity"),
+                    ("flu", "flu_pos_num", "flu_pos_den", "Influenza virological positivity"),
+                    ("rsv", "rsv_pos_num", "rsv_pos_den", "RSV virological positivity"),
                 ):
                     if ("sentinel_positivity", pval) in seen_ecdc_keys:
                         continue
@@ -1217,10 +1267,10 @@ class BriefingBuilder:
         who_pos_by_loc: Dict[str, Dict[str, Any]] = {}
         df_who = self.feed_store.read_feed("who_flunet")
         if df_who is not None and df_who.height > 0:
-            for loc_id, wk_s, spec_nb, inf_all in df_who.sort("week_start").select(["location_id", "week_start", "spec_processed", "inf_all"]).iter_rows():
-                if spec_nb and spec_nb > 0:
+            for loc_id, wk_s, pos_den, pos_num in df_who.sort("week_start").select(["location_id", "week_start", "flu_pos_den", "flu_pos_num"]).iter_rows():
+                if pos_den and pos_den > 0 and pos_num is not None:
                     who_pos_by_loc[str(loc_id)] = {
-                        "pct_pos": round((float(inf_all or 0) / float(spec_nb)) * 100.0, 1),
+                        "pct_pos": round((float(pos_num) / float(pos_den)) * 100.0, 1),
                         "date": str(wk_s)[:10],
                     }
 
