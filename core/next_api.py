@@ -130,6 +130,7 @@ class NextData:
         self._traj_cache_size = 32
         self._meta_cache: Dict[str, Dict[str, Any]] = {}
         self._meta_stamp: Optional[float] = None
+        self._profile_cache: Dict[str, Optional[Dict[str, Any]]] = {}  # model id -> data profile, same stamp as _meta_cache
         self._truth_cache: Dict[str, Tuple[Tuple, Dict[str, Tuple[List[str], List[float]]]]] = {}
         self._vlocs_cache: Dict[str, Tuple[Tuple, set]] = {}
 
@@ -142,6 +143,7 @@ class NextData:
             self._truth_cache.clear()
             self._vlocs_cache.clear()
             self._meta_cache.clear()
+            self._profile_cache.clear()
             self._meta_stamp = None
 
     def _base_stamp(self) -> Tuple:
@@ -255,6 +257,7 @@ class NextData:
         with self._lock:
             if self._meta_stamp != mtime:
                 self._meta_cache.clear()
+                self._profile_cache.clear()
                 self._meta_stamp = mtime
 
         cal = loader.get_calendar()
@@ -325,8 +328,18 @@ class NextData:
                 logger.debug("profile %s: %s", mid, exc)
                 return None
 
-        mids = list(models.keys())
-        profiles = dict(zip(mids, ordered_map(_profile, mids)))
+        # finding each model's table means listing its source folder, so profiles are kept until the model
+        # folders change (the stamp above); a request overlay's own models are never kept
+        shared = not current_overlay().has_models
+        with self._lock:
+            profiles = {m: self._profile_cache[m] for m in models if shared and m in self._profile_cache}
+        missing = [m for m in models if m not in profiles]
+        fresh = dict(zip(missing, ordered_map(_profile, missing)))
+        if shared and fresh:
+            with self._lock:
+                if self._meta_stamp == mtime:
+                    self._profile_cache.update(fresh)
+        profiles.update(fresh)
         data_h: Dict[str, set] = {}
         for prof in profiles.values():
             for t, tv in ((prof or {}).get("targets") or {}).items():

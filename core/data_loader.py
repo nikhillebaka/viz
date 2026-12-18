@@ -3994,12 +3994,35 @@ class SandboxDataLoader:
         elif season in hub_seasons:
             dates_set.update(hub_seasons[season])
 
-        for m in self.scan_models().values():
-            for d in m.get("dates", []):
-                if season == "all" or cal.season_for_date(d) == season:
-                    dates_set.add(d)
+        by_season = self._model_dates_by_season()
+        if season == "all":
+            for ds in by_season.values():
+                dates_set.update(ds)
+        else:
+            dates_set.update(by_season.get(season, ()))
 
         return sorted(list(dates_set), reverse=True)
+
+    def _model_dates_by_season(self) -> Dict[str, Set[str]]:
+        """Every model's forecast dates grouped by season: each distinct date is placed once, rather than
+        every model's every date once per season asked about. Memoized per model inventory; recomputed per
+        call while a request overlay adds its own models."""
+        models = self.scan_models()
+        cal = self.get_calendar()
+        shared = not current_overlay().has_models
+        sig = (self._models_gen, self._models_cache_mtime, len(models), id(cal))
+        cached = getattr(self, "_season_dates_cache", None)
+        if shared and cached is not None and cached[0] == sig:
+            return cached[1]
+        dates: Set[str] = set()
+        for m in models.values():
+            dates.update(m.get("dates") or ())
+        out: Dict[str, Set[str]] = {}
+        for d in dates:
+            out.setdefault(cal.season_for_date(d), set()).add(d)
+        if shared:
+            self._season_dates_cache = (sig, out)
+        return out
 
     def get_dates_for_seasons(self, seasons: List[str]) -> List[str]:
         """Return union of reference dates across a list of requested seasons."""
@@ -4028,11 +4051,9 @@ class SandboxDataLoader:
         cal = self.get_calendar()
         seasons_set = set()
         hub_seasons = self.get_hub_seasons()
-        seasons_set.update(hub_seasons.keys())
-        for m in self.scan_models().values():
-            for d in m.get("dates", []):
-                seasons_set.add(cal.season_for_date(d))
-        return sorted([s for s in seasons_set if len(self.get_dates_for_season(s)) > 0])
+        seasons_set.update(s for s, ds in hub_seasons.items() if ds)
+        seasons_set.update(s for s, ds in self._model_dates_by_season().items() if ds)
+        return sorted(seasons_set)
 
     def get_latest_reference_date(self) -> Optional[str]:
         """Dynamically find the most recent forecast reference date available."""
