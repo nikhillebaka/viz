@@ -13,6 +13,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -1062,6 +1063,15 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=400)
                 return
             self._handle_model_locations(ctx, query, horizons=horizons)
+        elif name == "group-scores":
+            # per place (group=location) or per forecast round (group=reference_date): each group's own
+            # pairwise relative WIS for every model in scope (place wins, rank over time)
+            try:
+                horizons = self._parse_horizons(query)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            self._handle_group_scores(ctx, query, horizons=horizons)
         else:
             self._send_json({"error": f"Unknown endpoint '{path}'"}, status=404)
 
@@ -2042,7 +2052,7 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     @staticmethod
     def _heatmap_scope(query: dict) -> dict:
-        """next/'s evaluation window for /api/next/heatmap: horizons=0,1 and dates=2025-11-01,… (rounds)."""
+        """next/'s evaluation window for /api/next/heatmap: horizons=0,1, dates=2025-11-01,… (rounds), weeks=a-b, phase."""
         out = {}
         raw_h = query.get("horizons", [""])[0].strip()
         if raw_h and raw_h.lower() != "all":
@@ -2050,6 +2060,13 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
         raw_d = query.get("dates", [""])[0].strip()
         if raw_d:
             out["dates"] = [d.strip() for d in raw_d.split(",") if d.strip()] or None
+        # the window on each forecast's target week (score views), as /api/next/metrics' weeks / phase
+        raw_w = query.get("weeks", [""])[0].strip()
+        if re.fullmatch(r"\d{1,2}[-:]\d{1,2}", raw_w):
+            out["weeks"] = raw_w
+        raw_p = query.get("phase", [""])[0].strip().lower()
+        if raw_p in ("pre", "peak", "post"):
+            out["phase"] = raw_p
         return out
 
     def _handle_season_curves(self, ctx: HubContext, query: dict):
@@ -2152,6 +2169,20 @@ class SandboxRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"error": str(exc)}, status=400)
         except Exception as exc:
             logger.exception("Model locations evaluation error: %s", exc)
+            self._send_json({"error": "Internal server error"}, status=500)
+
+    def _handle_group_scores(self, ctx: HubContext, query: dict, horizons: Optional[List[int]] = None):
+        group = query.get("group", ["location"])[0].strip()
+        if group not in ("location", "reference_date"):
+            self._send_json({"error": "group must be 'location' or 'reference_date'"}, status=400)
+            return
+        params = self._parse_eval_params(ctx, query, horizons=horizons)
+        try:
+            self._send_json(ctx.eval_engine.evaluate_groups(params, group))
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+        except Exception as exc:
+            logger.exception("Group scores evaluation error: %s", exc)
             self._send_json({"error": "Internal server error"}, status=500)
 
     def _route_remote_post(self, remote_mgr: Any, path: str):

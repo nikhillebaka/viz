@@ -89,6 +89,17 @@ function fitText(str, f, room, measure) {
   return s.trimEnd() + "…";
 }
 
+/* a forecast's median at time t (its last point's past the end; interpolated between points) */
+function medAt(pts, t) {
+  const last = pts[pts.length - 1];
+  if (t >= last.t) return last.med;
+  for (let i = pts.length - 1; i > 0; i--) {
+    const a = pts[i - 1], b = pts[i];
+    if (t >= a.t) return a.med + ((b.med - a.med) * (t - a.t)) / (b.t - a.t || 1);
+  }
+  return pts[0].med;
+}
+
 const bandable = (pts) => pts.every((p) => Number.isFinite(p.lo) && Number.isFinite(p.hi));
 
 /**
@@ -410,8 +421,10 @@ export function layoutFan(fan, opts, w, h) {
   const hotC = opts.hot != null ? context.find((c) => c.id === opts.hot) : null;
   const hot = hotC ? { id: hotC.id, line: hotC.line } : null;
 
-  // width rulers beside the fan, at the hovered forecast week (else the last horizon)
-  const fanEnd = x(horizonEnd);
+  // width rulers beside the fan, at the hovered forecast week (else the last horizon). The fan ends at the
+  // furthest forecast drawn, not the hub's furthest horizon (long-term models next to short-range ones)
+  const lastT = S.length ? Math.max(...S.map((s) => s.pts[s.pts.length - 1].t)) : horizonEnd;
+  const fanEnd = x(Math.min(horizonEnd, lastT));
   const rx0 = fanEnd + 18;
   let rulers = null;
   if (rk > 0.001 && B.length) {
@@ -426,9 +439,23 @@ export function layoutFan(fan, opts, w, h) {
 
   // direct labels at the end of each median, kept apart and inside the plot; a halo lets the dotted
   // observed line pass behind them
-  const lx = fanEnd + 14 + rk * (rulerW - 6); // labels ride with the fan, and step aside for rulers
+  // labels ride with the fan and step aside for rulers, but stay on screen: a fan running past the right
+  // edge (a long-term model) is labelled at the edge, at its median there. Panned into the past (the
+  // whole forecast off to the right), they're skipped
+  const labelFont = font(500, F.chart, F.sans);
+  const nameW = Math.min(160, Math.max(0, ...S.map((s) => measure(s.label, labelFont))));
+  const lx = xc >= w - 24 ? w : Math.max(xc + 12, Math.min(fanEnd + 14 + rk * (rulerW - 6), w - 18 - 10 - nameW)); // the name starts 10px past its dot
+  // a fan ending well short of the others (a short-range model beside long-term ones) is labelled at its
+  // own end, in a column of its own, rather than months away from its line
+  const colOf = (sr) => {
+    const xe = x(sr.pts[sr.pts.length - 1].t);
+    return fanEnd - xe > 80 && xe + 14 + nameW < lx - 24 ? xe + 14 : lx;
+  };
   const topB = topClear + 12, botB = ay - 10;
-  const labs = S.map((s) => ({ id: s.id, c: s.c, name: s.label, y: y(Math.min(s.pts[s.pts.length - 1].med, ymax)), alpha: s.open })).sort((a, b) => a.y - b.y);
+  const labs = S.map((sr) => {
+    const cx = colOf(sr);
+    return { id: sr.id, c: sr.c, name: sr.label, x: cx, y: y(Math.min(medAt(sr.pts, x.invert(cx - 14)), ymax)), alpha: sr.open };
+  }).sort((a, b) => a.y - b.y);
   // charted models with no forecast this week: dimmed, at the bottom of the stack. A model folding into
   // (or out of) a week without a forecast cross-fades: its label fades with the fan, the ghost fades in
   const i0 = clamp(Math.floor(t), 0, Math.max(0, n - 1)), i1 = Math.min(n - 1, i0 + 1);
@@ -440,12 +467,12 @@ export function layoutFan(fan, opts, w, h) {
   for (const o of missing) labs.push({ id: o.id, c: seriesColor(o.slot), name: o.label, y: NaN, ghost: `no forecast ${day(D[si])}` });
   // charted models with nothing at all this season or place: one quiet line, not a ghost each
   if (opts.absent) labs.push({ id: null, c: "transparent", name: "", y: NaN, ghost: opts.absent, summary: true });
-  stack(labs, topB, botB, LABEL_GAP);
+  for (const cx of new Set(labs.map((d) => d.x ?? lx))) stack(labs.filter((d) => (d.x ?? lx) === cx), topB, botB, LABEL_GAP);
   // context labels, all or nothing: shown only if every one fits at its own height without touching
   // another label; a mix of labelled and unlabelled grey lines would suggest some matter more
   if (C.length) {
     const ctx = C.map((c) => ({ id: c.id, c: INK3, name: c.label, y: clamp(y(Math.min(c.pts[c.pts.length - 1].med, ymax)), topB, botB), ctx: true }));
-    const taken = labs.map((d) => d.y);
+    const taken = labs.filter((d) => (d.x ?? lx) === lx).map((d) => d.y);
     const clear = (yy) => taken.every((ty) => Math.abs(ty - yy) >= CTX_GAP);
     const ys = ctx.map((d) => d.y).sort((a, b) => a - b);
     const fits = ys.every((yy, i) => (i === 0 || yy - ys[i - 1] >= CTX_GAP) && clear(yy));
@@ -465,7 +492,7 @@ export function layoutFan(fan, opts, w, h) {
     const fnt = font(weight, size, F.sans), full = d.summary ? d.ghost : d.name + (d.ghost ? ` · ${d.ghost}` : "");
     // a ghost or summary line has no line of its own to sit beside: rather than cut it, it slides left
     // into the empty room (never past the forecast shade); a series label stays in the column
-    const x = d.ghost || d.summary ? Math.max(Math.min(lx, w - 18 - 10 - measure(full, fnt)), Math.min(lx, xc + 12)) : lx;
+    const x = d.ghost || d.summary ? Math.max(Math.min(lx, w - 18 - 10 - measure(full, fnt)), Math.min(lx, xc + 12)) : d.x ?? lx;
     const text = fitText(full, fnt, Math.round(w - x - 10 - 8), measure); // never run off the chart; full name kept
     const len = measure(text, fnt);
     labels.push({

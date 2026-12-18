@@ -16,6 +16,7 @@ from pathlib import Path
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
 import polars as pl
 
 from viz.core.baselines import resolve_baseline, target_baseline_override
@@ -31,6 +32,8 @@ from viz.core.metrics import (
     intersect_task_keys,
     largest_common_subset,
     model_task_keys,
+    pairwise_sums_indexed,
+    relative_wis_from_sums,
     score_forecasts,
     score_pmf_forecasts,
     score_sample_forecasts,
@@ -618,6 +621,37 @@ class EvaluationEngine:
             "locations": table["models"].get(model_id, {}),
         }
 
+    def evaluate_groups(
+        self,
+        params: EvaluationParams,
+        group: str,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Pairwise Relative WIS (natural and log), WIS and counts for every model in scope, per place
+        (`group="location"`, every place, as `evaluate_model_locations`) or per forecast round
+        (`group="reference_date"`, in the scope's places). Each group is its own tournament among the
+        models with forecasts there, on the tasks each pair shares. Returns { target, baseline, group,
+        models: { model: { group key: { rel_wis, rel_wis_log, wis, wis_log, n } } } }; per round, also
+        cumulative: { round: { model: [rel, rel_log] } }, the season-to-date tournament after that round.
+        """
+        if group == "location":
+            table = self._evaluate_locations_table(params, force_refresh=force_refresh)
+        elif group == "reference_date":
+            cache_key = "date|" + self._compute_cache_key(params)
+            table = self._cache_get_or_run(
+                self._loc_eval_cache,
+                self._loc_eval_cache_lock,
+                self._loc_eval_inflight,
+                self._loc_eval_cache_size,
+                cache_key,
+                force_refresh,
+                lambda: self._evaluate_locations_table_uncached(params, group="reference_date"),
+            )
+        else:
+            raise ValueError(f"Invalid group '{group}' (expected location or reference_date)")
+        return {**table, "group": group}
+
     def _evaluate_locations_table(
         self,
         params: EvaluationParams,
@@ -647,7 +681,8 @@ class EvaluationEngine:
             lambda: self._evaluate_locations_table_uncached(loc_params),
         )
 
-    def _evaluate_locations_table_uncached(self, params: EvaluationParams) -> Dict[str, Any]:
+    def _evaluate_locations_table_uncached(self, params: EvaluationParams, group: str = "location") -> Dict[str, Any]:
+        """Per-group pairwise tournaments: `group` is the column each tournament is held within."""
         sc = self._resolve_eval_scope(params)
         if sc.is_pmf_target:
             return {"target": sc.target, "baseline": sc.baseline_id, "models": {}}
@@ -754,14 +789,17 @@ class EvaluationEngine:
             frames.append(df.select(sel))
 
         long = pl.concat(frames, how="diagonal_relaxed")
-        parts = long.partition_by("location", as_dict=True)
+        if group == "reference_date" and sc.locations_filter is not None:
+            long = long.filter(pl.col("location").is_in([str(x) for x in sc.locations_filter]))
+        parts = long.partition_by(group, as_dict=True)
         n_models = len(model_list)
         base_idx = model_idx_map.get(sc.baseline_id) if sc.baseline_id else None
-        task_cols = ["reference_date", "horizon"] + [ec for ec in sc.extra_cols if ec in long.columns]
+        other = "location" if group == "reference_date" else "reference_date"
+        task_cols = [other, "horizon"] + [ec for ec in sc.extra_cols if ec in long.columns]
         scope_idxs = [model_idx_map[m] for m in sc.requested_model_ids if m in model_idx_map] if sc.fair_flag else []
         per_model: Dict[str, Dict[str, Dict[str, Any]]] = {m: {} for m in model_list}
 
-        def _score_one_location(item: Tuple[Any, pl.DataFrame]) -> Optional[Tuple[str, Dict[str, Dict[str, Any]]]]:
+        def _score_one_group(item: Tuple[Any, pl.DataFrame]) -> Optional[Tuple[str, Dict[str, Dict[str, Any]]]]:
             loc_key, g = item
             loc = str(loc_key[0] if isinstance(loc_key, tuple) else loc_key)
             if sc.fair_flag and len(scope_idxs) > 1:
@@ -811,16 +849,72 @@ class EvaluationEngine:
                     "direct_pct_log": dir_log.get(m_idx),
                     "n": int(cnt),
                 }
-            return loc, loc_entries
+            # per round: the tournament's sums, to accumulate into the season-to-date tournament
+            sums = None
+            if group == "reference_date":
+                sums = (
+                    pairwise_sums_indexed(g, n_models, "wis", task_cols),
+                    pairwise_sums_indexed(g, n_models, "wis_log", task_cols),
+                )
+            return loc, loc_entries, sums
 
-        for res_loc in ordered_map(_score_one_location, list(parts.items())):
+        round_sums: Dict[str, Tuple[Any, Any]] = {}
+        for res_loc in ordered_map(_score_one_group, list(parts.items())):
             if res_loc is None:
                 continue
-            loc_s, loc_entries = res_loc
+            loc_s, loc_entries, sums = res_loc
             for m_name, entry in loc_entries.items():
                 per_model[m_name][loc_s] = entry
+            if sums is not None:
+                round_sums[loc_s] = sums
 
-        return {"target": sc.target, "baseline": sc.baseline_id, "models": per_model}
+        out: Dict[str, Any] = {"target": sc.target, "baseline": sc.baseline_id, "models": per_model}
+        if group == "reference_date":
+            out["cumulative"] = self._season_to_date(round_sums, model_list, base_idx)
+        return out
+
+    def _season_to_date(
+        self,
+        round_sums: Dict[str, Tuple[Any, Any]],
+        model_list: List[str],
+        base_idx: Optional[int],
+    ) -> Dict[str, Dict[str, List[Optional[float]]]]:
+        """
+        After each round, Relative WIS (natural, log) on every forecast of the season so far: the
+        leaderboard's tournament over those rounds, from the rounds' summed pairwise statistics, so the
+        newest round's values are the season leaderboard's. { round: { model: [rel, rel_log] } }.
+        """
+        out: Dict[str, Dict[str, List[Optional[float]]]] = {}
+        acc: List[Optional[Tuple[np.ndarray, np.ndarray]]] = [None, None]
+        season = None
+        for d in sorted(round_sums):
+            s_d = self._season_for_date(d)
+            if s_d != season:
+                acc, season = [None, None], s_d
+            for k, part in enumerate(round_sums[d]):
+                if part is not None:
+                    acc[k] = part if acc[k] is None else (acc[k][0] + part[0], acc[k][1] + part[1])
+            rel_lin, _ = relative_wis_from_sums(*acc[0], base_idx) if acc[0] is not None else ({}, {})
+            rel_log, _ = relative_wis_from_sums(*acc[1], base_idx) if acc[1] is not None else ({}, {})
+            out[d] = {
+                model_list[i]: [rel_lin.get(i), rel_log.get(i)]
+                for i in sorted(set(rel_lin) | set(rel_log))
+            }
+        return out
+
+    def _data_horizons(self, target: str) -> List[int]:
+        """Every horizon any model's forecasts for `target` have (from the loader's model profiles)."""
+        fn = getattr(self.loader, "model_data_profile", None)
+        if fn is None:
+            return []
+        out: Set[int] = set()
+        for mid in self.loader.scan_models():
+            try:
+                prof = fn(mid)
+            except Exception:
+                prof = None
+            out.update(((prof or {}).get("targets") or {}).get(target, {}).get("horizons") or [])
+        return sorted(out)
 
     def _season_for_date(self, d: str) -> str:
         if hasattr(self.loader, "get_season_for_date"):
@@ -983,11 +1077,21 @@ class EvaluationEngine:
                 selected_seasons = forecast_seasons or all_avail_seasons
                 dates_filter = self.loader.get_dates_for_season("all")
 
+        # a specific round within the seasons (next/'s "Selected date"): only that round's forecasts
+        if season_param and season_param.lower() != "current" and date_param and date_param != "all" and dates_filter is not None:
+            dates_filter = [d for d in dates_filter if d == date_param]
+            scope_type = "date"
+
         window_filter = self._build_window_filter(target, params.weeks, params.phase, calendar=cal)
         target_meta = self.config.get_target_metadata(target)
         if window_filter is not None and dates_filter:
+            # every horizon a round can reach: the declared ones and every one the forecasts have (a
+            # season-long model's early rounds reach weeks a 4-week task config never would)
             hm_meta = target_meta.get("horizons") or {}
             win_hs = sorted({int(x) for x in (*(hm_meta.get("required") or ()), *(hm_meta.get("optional") or ()))})
+            data_hs = self._data_horizons(target)
+            if data_hs:
+                win_hs = list(range(min([*win_hs, *data_hs]), max([*win_hs, *data_hs]) + 1))
             dates_filter = [d for d in dates_filter if window_filter.round_in_window(d, horizons=win_hs or None)]
 
         is_pmf_target = bool(
@@ -1579,6 +1683,9 @@ class EvaluationEngine:
                     "decomp_sharpness": None,
                     "decomp_overpred": None,
                     "decomp_underpred": None,
+                    "decomp_sharpness_log": None,
+                    "decomp_overpred_log": None,
+                    "decomp_underpred_log": None,
                     "calibration": {},
                     "count": 0,
                     "evaluated_dates_count": 0,
@@ -1672,6 +1779,9 @@ class EvaluationEngine:
                 "decomp_sharpness": sc["overall"].get("sharpness_component"),
                 "decomp_overpred": sc["overall"].get("overprediction_penalty"),
                 "decomp_underpred": sc["overall"].get("underprediction_penalty"),
+                "decomp_sharpness_log": sc["overall"].get("sharpness_component_log"),
+                "decomp_overpred_log": sc["overall"].get("overprediction_penalty_log"),
+                "decomp_underpred_log": sc["overall"].get("underprediction_penalty_log"),
                 "calibration": sc["overall"].get("calibration", {}),
                 "count": sc["overall"].get("count"),
                 "evaluated_dates_count": sc.get("metadata", {}).get("dates_count", 1),

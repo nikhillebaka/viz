@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { scopeOf, seasonWeekEnd, seasonWeekOf } from "../../sections/scope.js";
+import { scopeOf, seasonWeekEnd, seasonWeekOf, horizonBands, isSeasonLong, targetHorizons } from "../../sections/scope.js";
+import { groupWins, rankHistory, groupScoresQuery, biasOf, biasLevel, fmtBias } from "../../sections/scores/model.js";
 import { metricsRequest, modelLocationsQuery, rowsFrom, sortRows, exportRows, fmtRel, relLevel, relMapColor, relScaleFor, coverageLevel, delimited, datesLabel, horizonsLabel, scoredHorizons, cliCommand } from "../../sections/scores/model.js";
 import { parseUrl, writeUrl } from "../../features/url.js";
 
@@ -391,4 +392,76 @@ test("URL ?cols=horizons round-trips and keeps legacy ?cols=h0,h1 parsing intact
   assert.equal(writeUrl({ target: "t", location: "US", date: "2026-01-10", scores: parsed.scores }, m), "?cols=wins,horizons");
   const legacy = parseUrl("cols=h0,h1", m);
   assert.deepEqual(legacy.scores?.cols, ["h0", "h1"]);
+});
+
+test("season-long and short-range models: data horizons, bands, and the long glyph", () => {
+  const m = {
+    targets: [{ id: "t", horizons: [-1, 0, 1, 2, 3, 4], data_horizons: [0, 1, 2, 3, 4, 5, 6, 7, 8] }],
+    models: [
+      { id: "short", horizons: { t: [0, 1, 2, 3, 4] }, horizons_latest: { t: [0, 1, 2, 3, 4] } },
+      { id: "long", horizons: { t: [0, 1, 2, 3, 4, 5, 6, 7, 8] }, horizons_latest: { t: [0, 1, 2, 3, 4, 5, 6, 7, 8] } },
+    ],
+  };
+  m.targetById = new Map(m.targets.map((t) => [t.id, t]));
+  m.modelById = new Map(m.models.map((x) => [x.id, x]));
+  assert.deepEqual(targetHorizons(m, "t"), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(isSeasonLong(m, "long", "t"), true);
+  assert.equal(isSeasonLong(m, "short", "t"), false);
+  assert.deepEqual(horizonBands(m, "t", [1, 2, 3, 4, 5, 6, 7, 8]), { shortMax: 4, short: [1, 2, 3, 4], long: [5, 6, 7, 8] });
+  m.models.pop();
+  assert.equal(horizonBands(m, "t", [1, 2, 3, 4]), null);
+});
+
+test("selected date: the chart's round alone, its season, and a date on the requests", () => {
+  const st = { date: "2025-12-06", target: "t", location: "US", sel: { selected: [] }, scope: { round: "chart", seasons: ["2024-2025"] } };
+  const sc = scopeOf(st, manifest);
+  assert.equal(sc.round, "2025-12-06");
+  assert.deepEqual(sc.seasons, ["2025-2026"]);
+  assert.match(metricsRequest(sc, { target: "t", selected: ["A"], allSeasons: ["2024-2025", "2025-2026"] }).query, /date=2025-12-06/);
+  assert.match(groupScoresQuery("location", sc, { target: "t", models: ["A", "B"] }), /date=2025-12-06/);
+  assert.equal(datesLabel(sc, (x) => x, 2), "Dec 6 round");
+  const m = {
+    ...manifest, seasonById: new Map([["2024-2025", {}], ["2025-2026", {}]]),
+    modelById: new Map([["B", {}]]), targetById: new Map([["t", {}]]), locationById: new Map([["US", {}]]),
+    default_target: "t", targets: [{ id: "t" }], locations: [{ id: "US" }], recommended: [], allRounds: [{ iso: "2025-12-06", t: Date.UTC(2025, 11, 6) }],
+  };
+  const qs = writeUrl({ target: "t", location: "US", date: "2025-12-06", scope: { round: "chart" }, scores: { sort: "rel", rev: false, cols: [], open: [] } }, m);
+  assert.equal(qs, "?rd=chart");
+  assert.equal(parseUrl(qs, m).scope?.round, "chart");
+});
+
+test("place wins: lowest Relative WIS per group among the models, only where two or more compete", () => {
+  const resp = { models: {
+    A: { MA: { rel_wis: 0.8, rel_wis_log: 0.9, n: 4 }, CA: { rel_wis: 1.2, rel_wis_log: 0.7, n: 4 }, TX: { rel_wis: 0.5, n: 4 } },
+    B: { MA: { rel_wis: 1.1, rel_wis_log: 1.0, n: 4 }, CA: { rel_wis: 0.9, rel_wis_log: 1.1, n: 4 } },
+  } };
+  const w = groupWins(resp, ["A", "B"], false);
+  assert.deepEqual(w.get("A"), { won: 1, competed: 2, groups: ["MA"] });
+  assert.deepEqual(w.get("B"), { won: 1, competed: 2, groups: ["CA"] });
+  assert.deepEqual(groupWins(resp, ["A", "B"], true).get("A").won, 2);
+});
+
+test("rank over time: each round's own rank, and the season-to-date tournament's", () => {
+  const resp = {
+    models: {
+      A: { "2025-01-04": { rel_wis: 0.5, rel_wis_log: 0.6, n: 4 }, "2025-01-11": { rel_wis: 2, rel_wis_log: 1.9, n: 1 } },
+      B: { "2025-01-04": { rel_wis: 1, rel_wis_log: 1, n: 4 }, "2025-01-11": { rel_wis: 1, rel_wis_log: 1, n: 1 } },
+      C: { "2025-01-11": { rel_wis: 0.8, rel_wis_log: 0.7, n: 1 } },
+    },
+    // the leaderboard's tournament after each round: A stays ahead on the season despite one bad round
+    cumulative: { "2025-01-04": { A: [0.5, 0.6], B: [1, 1] }, "2025-01-11": { A: [0.7, 1.2], B: [1, 1], C: [0.9, 0.8] } },
+  };
+  assert.deepEqual(rankHistory(resp, "A").map((p) => [p.rank, p.of, p.cum, p.cumOf]), [[1, 2, 1, 2], [3, 3, 1, 3]]);
+  assert.deepEqual(rankHistory(resp, "A", { log: true }).map((p) => p.cum), [1, 3]);
+  // among the leaderboard's rows only (C not selected): C's scores still count in the tournament, not in the rank
+  assert.deepEqual(rankHistory(resp, "A", { log: true, among: ["B"] }).map((p) => [p.rank, p.of, p.cum, p.cumOf]), [[1, 2, 1, 2], [2, 2, 2, 2]]);
+});
+
+test("bias: overprediction against underprediction, one signed number", () => {
+  assert.equal(biasOf({ over: 3, under: 1 }), 0.5);
+  assert.equal(biasOf({ over: 0, under: 2 }), -1);
+  assert.equal(biasOf({ over: 0, under: 0 }), null);
+  assert.equal(biasOf({ over: null, under: 1 }), null);
+  assert.deepEqual([fmtBias(0.5), fmtBias(-0.314), fmtBias(0.001), fmtBias(null)], ["+0.50", "−0.31", "0.00", "–"]);
+  assert.deepEqual([0.05, -0.2, 0.5, -1].map(biasLevel), [5, 6, 7, 9]);
 });

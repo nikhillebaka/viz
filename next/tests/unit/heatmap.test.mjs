@@ -8,6 +8,9 @@ test("views snap to valid axes, metrics and sorts", () => {
   assert.equal(v.metric, "relwis");
   assert.equal(v.sort, "");
   assert.deepEqual(metricsFor({ rows: "location", cols: "date", model: "truth" }, false), ["count", "trend"]);
+  // score views offer the log scale's scores too, beside the natural ones
+  assert.deepEqual(metricsFor({ rows: "model", cols: "date" }, false).slice(0, 4), ["relwis", "relwis_log", "wis", "wis_log"]);
+  assert.equal(requestFor(normalizeView({ rows: "model", cols: "date", metric: "relwis_log" }, true), { target: "t" }).metric, "wis_log");
   const s = swapView(normalizeView({ rows: "model", cols: "horizon" }, true), true);
   assert.deepEqual([s.rows, s.cols], ["horizon", "model"]);
 });
@@ -78,4 +81,16 @@ test("normalizeView preserves dynamic negative and extended horizons", () => {
   assert.equal(normalizeView({ horizon: -1 }, true).horizon, -1);
   assert.equal(normalizeView({ horizon: 4 }, true).horizon, 4);
   assert.equal(normalizeView({ horizon: "bad" }, true).horizon, 1);
+});
+
+test("relative WIS falls back to the field's geometric mean where the baseline has no forecast", () => {
+  // a 4-week baseline next to season-long models: no baseline cell at 5 weeks
+  const r = { y_keys: ["base", "good", "bad"], x_keys: ["1", "5"], raw_matrix: [[4, null], [2, 2], [8, 8]] };
+  const g = buildGrid(r, { rows: "model", cols: "horizon", metric: "relwis", sort: "alpha", scale: "none" }, { baseline: "base" });
+  const nC = g.cols.length, ix = (rk, ck) => g.rows.findIndex((x) => x.key === rk) * nC + g.cols.findIndex((x) => x.key === ck);
+  assert.equal(g.values[ix("good", "1")], 0.5);
+  assert.equal(g.pooled[ix("good", "1")], 0);
+  assert.equal(g.values[ix("good", "5")], 0.5); // 2 / geomean(2, 8)
+  assert.equal(g.values[ix("bad", "5")], 2);
+  assert.equal(g.pooled[ix("bad", "5")], 1);
 });

@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import shutil
 import threading
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from viz.remote.hubs import BUILTIN_HUBS, HubSpec
@@ -58,6 +59,16 @@ TRUTH_FILES = {
 # which takes it again. A plain Lock deadlocks every later write (and every manifest save).
 _write_lock = threading.RLock()
 
+# `state_mtime()` and registry reads are reused for this long. Request paths call them once per model or hub
+# (cache_manager.hub_key -> active_remote_hub_ids, catalog stamps, workspace_hubs_brief), and each call reads
+# hubs.json and stats ~3 files per hub: thousands of syscalls per manifest. While a background build or feed
+# refresh holds the GIL, every syscall can wait a full GIL switch interval (5 ms) to resume, which turned a
+# 0.15 s manifest into tens of seconds.
+_READ_MEMO_TTL_S = 1.0
+# Bumped by every JSON write below (registry, manifests), so a memoized read never hides a change made through
+# this module, in any RemoteStore instance; files written by other code show up within the TTL.
+_write_gen = 0
+
 
 def _fsync_dir(directory: Path) -> None:
     """Best-effort fsync of a directory so a completed rename survives power loss (POSIX only)."""
@@ -86,6 +97,8 @@ def _atomic_write_json(path: Path, data: Any):
         os.replace(tmp, path)
         _fsync_dir(path.parent)
     finally:
+        global _write_gen
+        _write_gen += 1
         if tmp.exists():
             tmp.unlink(missing_ok=True)
 
@@ -140,10 +153,27 @@ class RemoteStore:
         self._active_cache: Optional[tuple] = None
         self._tasks_meta_cache: Dict[str, tuple] = {}
         self._manifest_cache: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
+        self._state_memo: Optional[Tuple[float, int, float]] = None  # (monotonic time, _write_gen, stamp)
+        self._registry_memo: Optional[Tuple[Optional[tuple], int, Dict[str, Any]]] = None  # (stat sig, _write_gen, registry)
 
     # ---- registry -------------------------------------------------------------------------------------
 
-    def _registry(self) -> Dict[str, Any]:
+    def _registry(self, *, fresh: bool = False) -> Dict[str, Any]:
+        """
+        hubs.json, normalised. Each call returns its own copy. The parsed file is reused while neither a write
+        through this module nor the file's stat signature has changed (one stat instead of open/read/parse, so
+        edits from outside the process are still seen at once); writers pass `fresh=True` so a
+        read-modify-write always starts from the file.
+        """
+        gen = _write_gen
+        try:
+            st = self.registry_path.stat()
+            sig: Optional[tuple] = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            sig = None
+        memo = self._registry_memo
+        if not fresh and memo is not None and memo[0] == sig and memo[1] == gen:
+            return copy.deepcopy(memo[2])
         reg = _read_json(self.registry_path, {}, quarantine_corrupt=True)
         if not isinstance(reg, dict):
             reg = {}
@@ -153,6 +183,7 @@ class RemoteStore:
             reg["enabled"] = {}
         if not isinstance(reg.get("settings"), dict):
             reg["settings"] = {}
+        self._registry_memo = (sig, gen, copy.deepcopy(reg))
         return reg
 
     def get_settings(self) -> Dict[str, Any]:
@@ -165,14 +196,14 @@ class RemoteStore:
 
     def set_auto_update_daily(self, enabled: bool) -> Dict[str, Any]:
         with _write_lock:
-            reg = self._registry()
+            reg = self._registry(fresh=True)
             reg["settings"]["auto_update_daily"] = bool(enabled)
             _atomic_write_json(self.registry_path, reg)
             return self.get_settings()
 
     def record_auto_update(self, ts_iso: str) -> Dict[str, Any]:
         with _write_lock:
-            reg = self._registry()
+            reg = self._registry(fresh=True)
             reg["settings"]["last_auto_update"] = str(ts_iso)
             _atomic_write_json(self.registry_path, reg)
             return self.get_settings()
@@ -211,7 +242,7 @@ class RemoteStore:
 
     def add_custom_hub(self, spec: HubSpec):
         with _write_lock:
-            reg = self._registry()
+            reg = self._registry(fresh=True)
             reg["custom_hubs"] = [h for h in reg["custom_hubs"] if h.get("id") != spec.id] + [spec.to_dict()]
             _atomic_write_json(self.registry_path, reg)
             with self._cache_lock:
@@ -223,7 +254,7 @@ class RemoteStore:
 
     def set_enabled(self, hub_id: str, enabled: bool):
         with _write_lock:
-            reg = self._registry()
+            reg = self._registry(fresh=True)
             reg["enabled"][hub_id] = bool(enabled)
             _atomic_write_json(self.registry_path, reg)
             with self._cache_lock:
@@ -236,7 +267,7 @@ class RemoteStore:
             d = self.hub_dir(hub_id)
             if d.exists():
                 shutil.rmtree(d, ignore_errors=True)
-            reg = self._registry()
+            reg = self._registry(fresh=True)
             reg["custom_hubs"] = [h for h in reg["custom_hubs"] if h.get("id") != hub_id]
             reg["enabled"].pop(hub_id, None)
             _atomic_write_json(self.registry_path, reg)
@@ -427,7 +458,15 @@ class RemoteStore:
                 self._tasks_meta_cache.pop(hub_id, None)
 
     def state_mtime(self) -> float:
-        """Combined modification stamp of the registry, manifests, tasks, and locations."""
+        """
+        Combined modification stamp of the registry, manifests, tasks, and locations. Reused for
+        `_READ_MEMO_TTL_S` seconds unless a write through this module happened since.
+        """
+        now = time.monotonic()
+        gen = _write_gen
+        memo = self._state_memo
+        if memo is not None and memo[1] == gen and now - memo[0] < _READ_MEMO_TTL_S:
+            return memo[2]
         stamp = 0.0
         paths: List[Path] = [self.registry_path]
         for s in self.hub_specs():
@@ -439,4 +478,6 @@ class RemoteStore:
                 stamp = max(stamp, p.stat().st_mtime)
             except OSError:
                 pass
+        # Stamped with the time and generation from before the stats, so a change during them is re-read.
+        self._state_memo = (now, gen, stamp)
         return stamp

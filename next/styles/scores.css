@@ -50,6 +50,46 @@
 
 /* ---------- the leaderboard ---------- */
 .sc-board { margin-top: var(--space-8); font-size: var(--text-control); }
+/* past their narrowest the rows slide sideways together (two tracks, moved by script), with no scrollbar; a faded
+ * edge says more is that way. overflow: clip, unlike a scroller, keeps the footer stuck to the screen */
+.sc-board { touch-action: pan-y; }
+.sc-board-x { overflow-x: clip; overflow-clip-margin: var(--space-4); }
+.sc-board.is-slide :is(.sc-track, .sc-pin) { will-change: transform; }
+.sc-track > .sc-row { min-width: var(--sc-min, 0); }
+.sc-track > .sc-divider { min-width: calc(var(--sc-min, 0px) - 2 * var(--space-4)); }
+.sc-board.is-more-r .sc-board-x {
+  mask-image: linear-gradient(to right, #000 calc(100% - var(--space-32)), transparent);
+}
+/* the titles fade like the rows, but painted over them below their line: a mask would fade the line and the
+ * solid background too, letting the rows they ride over show through */
+.sc-board.is-more-r .sc-board-head::after {
+  content: ""; position: absolute; z-index: 2; top: 0; right: 0; bottom: 0; width: var(--space-32); pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--surface-paper));
+}
+/* the rank and model name stay put at the left while the numbers slide under them (as the column titles
+ * stay at the bottom); each covers the gap and padding beside it, and the name fades into the numbers */
+.sc-pin {
+  position: relative; z-index: 1; align-self: stretch; display: flex; align-items: center;
+  background: linear-gradient(var(--row-fill, transparent), var(--row-fill, transparent)), var(--surface-paper);
+}
+.sc-pin > .sc-label { height: auto; align-self: center; }
+.sc-head.sc-pin { background: var(--surface-paper); } /* "Model" stays over the titles sliding under it */
+.sc-pin:first-child {
+  justify-content: flex-end; margin-left: calc(-1 * var(--space-4)); padding-left: var(--space-4);
+  margin-right: calc(-1 * var(--sc-gap)); padding-right: var(--sc-gap);
+  border-radius: var(--radius-tag) 0 0 var(--radius-tag);
+}
+.sc-board.is-more-l .sc-pin:not(:first-child)::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 100%; width: var(--sc-gap); pointer-events: none;
+  background: linear-gradient(to right, var(--row-fill, transparent), transparent), linear-gradient(to right, var(--surface-paper), transparent);
+}
+/* the column titles: a footer that rides the bottom of the screen, then rests under the last row */
+.sc-board-head {
+  position: sticky; bottom: 0; z-index: var(--z-chrome); overflow-x: clip;
+  margin-top: var(--space-4);
+  border-top: var(--stroke-hairline) solid var(--line-hairline);
+  background: var(--surface-paper);
+}
 .sc-row {
   display: grid; grid-template-columns: var(--sc-grid); column-gap: var(--sc-gap); align-items: center;
   height: var(--size-chip); padding: 0 var(--space-4);
@@ -57,8 +97,9 @@
   cursor: default;
 }
 .sc-row[data-id] { cursor: pointer; }
-.sc-row[data-id]:hover, .sc-row.is-hover { background-color: var(--fill-hover); }
-.sc-row.is-focus { background-color: var(--fill-selected); }
+.sc-row { --row-fill: transparent; }
+.sc-row[data-id]:hover, .sc-row.is-hover { --row-fill: var(--fill-hover); background-color: var(--fill-hover); }
+.sc-row.is-focus { --row-fill: var(--fill-selected); background-color: var(--fill-selected); }
 .sc-row.is-base, .sc-row.is-off { color: var(--ink-tertiary); }
 .sc-row.is-small .sc-num { color: var(--ink-tertiary); }
 
@@ -99,6 +140,8 @@
 .sc-g-off, .sc-g-part { width: var(--space-12); border-radius: 50%; box-shadow: inset 0 0 0 var(--stroke-hairline) var(--ink-faint); }
 .sc-g-part { background: conic-gradient(var(--ink-tertiary) var(--p), transparent 0); }
 .sc-g-warn { color: var(--status-warning); font-weight: var(--weight-strong); }
+.sc-split { stroke: var(--ink-faint); stroke-width: var(--stroke-hairline); stroke-dasharray: 2 3; }
+.sc-split-label { fill: var(--ink-tertiary); }
 
 /* Rel. WIS: the number, and a lollipop from 1.000 on an adaptive log axis (½× … 2×, or ¼× … 2×) */
 .sc-rel { display: flex; align-items: center; gap: var(--space-12); height: 100%; min-width: 0; }
@@ -126,13 +169,7 @@
 }
 .sc-row.is-add { height: var(--size-row); }
 
-/* the column titles: a footer that rides the bottom of the screen, then rests under the last row */
-.sc-headrow {
-  position: sticky; bottom: 0; z-index: var(--z-chrome);
-  height: var(--size-row); margin-top: var(--space-4);
-  border-top: var(--stroke-hairline) solid var(--line-hairline); border-radius: 0;
-  background: var(--surface-paper);
-}
+.sc-headrow { height: var(--size-row); border-radius: 0; }
 .sc-head {
   height: 100%; padding: 0; margin: 0; border: 0; background: none; cursor: pointer;
   font-size: var(--text-small); font-weight: var(--weight-medium); text-align: right; white-space: nowrap; color: var(--ink-tertiary);
@@ -164,6 +201,7 @@
 }
 .sc-block { min-width: 0; }
 .sc-wide { grid-column: 1 / -1; }
+.sc-span2 { grid-column: span 2; }
 .sc-block-title {
   display: flex; align-items: baseline; gap: var(--space-4);
   margin-bottom: var(--space-8);
@@ -191,6 +229,12 @@
 
 .sc-cov-wrap { max-width: calc(var(--space-56) * 5); }
 .sc-cov { width: 100%; height: calc(var(--space-56) * 3); overflow: visible; }
+/* Rank (the expanded row): season to date as the line, each round as dots; rank 1 on top */
+.sc-rank-wrap { max-width: calc(var(--space-56) * 5); }
+.sc-rankfig { display: block; width: 100%; height: calc(var(--space-56) * 2); overflow: visible; }
+.sc-rank-pt { fill: var(--ink-faint); cursor: pointer; }
+.sc-rank-pt:hover { fill: var(--ink-primary); }
+.sc-rank-hit { fill: transparent; }
 
 .sc-tiles {
   display: grid; grid-template-columns: repeat(var(--cols), var(--space-20)); grid-auto-rows: var(--space-20); gap: var(--space-2);
@@ -244,6 +288,12 @@
 .sc-map-ticks span:last-child { transform: translateX(-100%); }
 
 .sc-subs { display: grid; gap: var(--space-6); }
+/* more than three seasons: three show, the rest scroll (the newest stays on top) */
+.sc-subs.is-scroll {
+  width: max-content; max-width: 100%; max-height: calc(3 * var(--space-16) + 2.5 * var(--space-6)); overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; padding-right: var(--space-4);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--space-8)), transparent);
+}
 .sc-sub-row { display: grid; grid-template-columns: var(--space-56) auto var(--space-56); align-items: center; justify-content: start; gap: var(--space-12); }
 .sc-sub-season, .sc-sub-n { font-size: var(--text-axis); color: var(--ink-tertiary); }
 .sc-ticks { display: inline-flex; align-items: center; gap: var(--space-2); height: var(--space-16); }
@@ -306,6 +356,8 @@
 
 /* ---------- the Dates popover ---------- */
 .sc-chips { display: flex; flex-wrap: wrap; gap: var(--space-6); padding: var(--space-2) var(--space-8) var(--space-6); }
+.sc-chips + .sc-chips { padding-top: var(--space-4); }
+.sc-dates-window[hidden] { display: none; }
 .sc-season-wrap { padding: 0 var(--space-8); }
 .sc-season { width: 100%; height: calc(var(--space-56) * 2 + var(--space-16)); overflow: visible; touch-action: none; cursor: crosshair; border-radius: var(--radius-tag); }
 .sc-curve { fill: none; stroke: var(--ink-primary); stroke-width: var(--stroke-observed); stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
@@ -323,9 +375,6 @@
   scrollbar-width: thin; scrollbar-color: var(--ink-faint) transparent;
 }
 
-@media (max-width: 1080px) {
-  .sc-board { overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; scrollbar-color: var(--ink-faint) transparent; }
-}
 @media (max-width: 900px) {
   .sc-scope { height: auto; min-height: var(--peek); padding-bottom: var(--space-8); flex-wrap: wrap; gap: var(--space-8) var(--space-16); }
   .sc-figs-scope { margin-top: var(--space-24); }

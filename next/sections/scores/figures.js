@@ -90,6 +90,12 @@ export function lineFigure(svg, o) {
     grid.append(s("text", { x: pad.l - 6, y: y(t), class: "sc-tick", "text-anchor": "end", "dominant-baseline": "middle", text: o.y.fmt(t) }));
   }
   for (const t of o.x.ticks) grid.append(s("text", { x: X(t), y: h - 6, class: "sc-tick", "text-anchor": "middle", text: o.x.fmt(t) }));
+  if (o.split) {
+    const sx = X(o.split.at);
+    grid.append(s("line", { x1: sx, x2: sx, y1: pad.t, y2: h - pad.b, class: "sc-split" }));
+    grid.append(s("text", { x: sx - 4, y: pad.t + 6, class: "sc-tick sc-split-label", "text-anchor": "end", text: o.split.left }));
+    grid.append(s("text", { x: sx + 4, y: pad.t + 6, class: "sc-tick sc-split-label", "text-anchor": "start", text: o.split.right }));
+  }
   svg.append(grid);
 
   const hovering = o.hover != null;
@@ -195,10 +201,17 @@ export function horizonFigure(svg, rows, o) {
     pts: hs.map((hh) => [hh, r.byH[hh]?.rel ?? null]),
   }));
   const ax = ratioAxis(series.flatMap((se) => se.pts.map((p) => p[1])));
+  // many horizons (season-long models): a tick every few, always the first and last
+  const every = Math.max(1, Math.ceil(hs.length / 8));
+  const xt = hs.filter((hh, i) => i % every === 0 || i === hs.length - 1);
+  // where the ratio's reference changes from the baseline to the field (the baseline stops forecasting)
+  const refOf = (hh) => active.map((r) => r.byH[hh]?.ref).find(Boolean) || null;
+  const firstPool = hs.find((hh) => refOf(hh) === "pool");
   lineFigure(svg, {
     ...o, series, ref: 1,
-    x: { domain: [hs[0] - 0.2, hs.at(-1) + 0.2], ticks: hs, fmt: (v) => `${v} ${o.hUnit || "wk"}` },
+    x: { domain: [hs[0] - 0.2, hs.at(-1) + 0.2], ticks: xt, fmt: (v) => `${v} ${o.hUnit || "wk"}` },
     y: { ...ax, log: true, fmt: (v) => String(v) },
+    split: firstPool != null && firstPool > hs[0] ? { at: firstPool - 0.5, left: "vs baseline", right: "vs field" } : null,
   });
 }
 

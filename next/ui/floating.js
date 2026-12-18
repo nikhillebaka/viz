@@ -278,6 +278,20 @@ let tipEl = null, tipTimer = 0, tipHiddenAt = -Infinity, tipFor = null, tipStop 
  * @param {{ placement?: string }} [opts]
  * @returns {{ set(text: string): void, destroy(): void }}
  */
+/* A wrapped box keeps its full max-width in CSS, leaving a ragged gap at the right of its text: once the
+ * text is in, size the box to its longest line so the padding is the same on both sides */
+function fitTip(t) {
+  t.style.width = "";
+  const range = document.createRange();
+  range.selectNodeContents(t);
+  const rs = [...range.getClientRects()];
+  if (rs.length < 2) return; // one line: max-content already fits it exactly
+  const text = Math.max(...rs.map((r) => r.right)) - Math.min(...rs.map((r) => r.left));
+  const cs = getComputedStyle(t);
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+  t.style.width = `${Math.ceil(text + pad)}px`;
+}
+
 export function tooltip(el, text, { placement = "top" } = {}) {
   const id = `c-tip-${++tipN}`;
   el.setAttribute("aria-describedby", id);
@@ -286,6 +300,7 @@ export function tooltip(el, text, { placement = "top" } = {}) {
     tipEl ||= h("div", { class: "c-tooltip", role: "tooltip" });
     tipEl.id = id; tipEl.textContent = text;
     if (!tipEl.isConnected) document.body.appendChild(tipEl);
+    fitTip(tipEl);
     tipFor = el;
     tipStop();
     tipStop = autoUpdate(el, tipEl, () => {
@@ -313,7 +328,7 @@ export function tooltip(el, text, { placement = "top" } = {}) {
     on(el, "keydown", (e) => { if (e.key === "Escape") hide(); }),
   ];
   return {
-    set(t) { text = t; if (tipFor === el) tipEl.textContent = t; },
+    set(t) { text = t; if (tipFor === el) { tipEl.textContent = t; fitTip(tipEl); } },
     destroy() { hide(); offs.forEach((off) => off()); el.removeAttribute("aria-describedby"); },
   };
 }

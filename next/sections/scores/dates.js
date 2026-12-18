@@ -1,13 +1,18 @@
 /* The Dates popover: the evaluation window.
- * Seasons (multi, following the chart by default), phase, and a week range drawn on the seasons' observed
- * curves. Changes apply live; the range applies on release. Reset returns to following the chart. */
+ * Seasons (multi, following the chart by default) or the chart's round alone, then phase and a week range
+ * drawn on the seasons' observed curves. Phase and weeks pick the weeks being FORECAST (each forecast's
+ * target week), whichever round made it; every section reads them that way. They step away while the
+ * round alone is scored. Changes apply live; the range applies on release. Reset returns to following
+ * the chart. */
 import { h, on } from "../../lib/dom.js";
-import { openPopover } from "../../ui/floating.js";
+import { openPopover, tooltip } from "../../ui/floating.js";
 import { linear } from "../../lib/scale.js";
 import { fitLabels } from "../../lib/labels.js";
 import { scopeOf, setScope, startYearOf } from "../scope.js";
 import { loadCurves } from "./data.js";
 import { PHASE_LABEL, weeksDates } from "./model.js";
+import { fmtDay } from "../../lib/format.js";
+import { parseIso } from "../../lib/scale.js";
 import { s } from "./figures.js";
 
 const W1 = 1, W53 = 53;
@@ -34,38 +39,56 @@ export function openDates(anchor, ctx) {
       const phases = h("div", { class: "sc-chips", role: "group", "aria-label": "Phase" });
       const plot = s("svg", { class: "sc-season", role: "img" });
       const readout = h("div", { class: "sc-readout" });
-      const reset = h("button", { type: "button", class: "c-section-action", onclick: () => setScope(store, { seasons: null, weeks: null, phase: null }) }, "Reset");
+      const reset = h("button", { type: "button", class: "c-section-action", onclick: () => setScope(store, { seasons: null, weeks: null, phase: null, round: null }) }, "Reset");
       const follow = h("span", { class: "c-section-count" });
-      body.append(
-        h("div", { class: "c-section" }, h("span", { class: "c-section-title" }, "Seasons"), follow, reset),
-        chips,
+      // phase and weeks: hidden while the chart's round alone is scored
+      const windowPart = h("div", { class: "sc-dates-window" },
         h("div", { class: "c-section" }, h("span", { class: "c-section-title" }, "Phase")),
         phases,
         h("div", { class: "c-section" }, h("span", { class: "c-section-title" }, "Weeks")),
         h("div", { class: "sc-season-wrap" }, plot),
         readout,
       );
+      body.append(
+        h("div", { class: "c-section" }, h("span", { class: "c-section-title" }, "Seasons"), follow, reset),
+        chips,
+        windowPart,
+      );
 
+      const roundChip = (iso, onNow) => {
+        const b = h("button", {
+          type: "button", class: "c-chip", "aria-pressed": String(onNow),
+          onclick: () => setScope(store, { round: onNow ? null : "chart" }),
+        }, `${fmtDay(parseIso(iso))} only`);
+        tooltip(b, "The round on the chart");
+        return b;
+      };
       const render = () => {
-        const sc = scopeOf(store.get(), manifest);
+        const st = store.get();
+        const sc = scopeOf(st, manifest);
         const on = new Set(sc.seasons);
-        follow.textContent = sc.following ? "follows chart" : "";
-        reset.hidden = sc.following && !sc.weeks && !sc.phase;
+        follow.textContent = sc.following && !sc.round ? "follows chart" : "";
+        reset.hidden = sc.following && !sc.weeks && !sc.phase && !sc.round;
+        windowPart.hidden = !!sc.round;
+        if (sc.round) on.clear();
         const allOn = seasons.length > 1 && seasons.every((x) => on.has(x));
         chips.replaceChildren(...[
           ...seasons.map((id) => h("button", {
             type: "button", class: ["c-chip", sc.following && on.has(id) && "is-following"], "aria-pressed": String(on.has(id)),
             onclick: () => {
+              if (sc.round) return setScope(store, { seasons: [id], round: null });
               const next = new Set(sc.seasons);
               if (next.has(id)) next.delete(id); else next.add(id);
               if (!next.size) next.add(id); // one season always stays
-              setScope(store, { seasons: [...next] });
+              setScope(store, { seasons: [...next], round: null });
             },
           }, label(id))),
           seasons.length > 1 ? h("button", {
             type: "button", class: "c-chip", "aria-pressed": String(allOn),
-            onclick: () => setScope(store, { seasons: allOn ? [sc.seasons[0] || seasons[0]] : [...seasons] }),
+            onclick: () => setScope(store, { seasons: allOn ? [sc.seasons[0] || seasons[0]] : [...seasons], round: null }),
           }, "All") : null,
+          // the chart's round alone: the forecasts on the fan
+          st.date ? roundChip(st.date, !!sc.round) : null,
         ].filter(Boolean));
         phases.replaceChildren(...[[null, "Full"], ...Object.entries(PHASE_LABEL)].map(([v, l]) => h("button", {
           type: "button", class: "c-chip", "aria-pressed": String(sc.phase === v), onclick: () => setScope(store, { phase: v }),
@@ -86,7 +109,11 @@ export function openDates(anchor, ctx) {
       const loc = sc.place === "current"
         ? store.get().location
         : (manifest.locationById.has("US") ? "US" : (manifest.default_location || store.get().location));
-      loadCurves(store.get().target, loc, seasons).then((d) => { curves = d; if (plot.isConnected) render(); }, () => { curves = { curves: [], failed: true }; if (plot.isConnected) render(); });
+      // a place with no observed series for this target (MetroCast's states) falls back to the chart's place
+      const chartLoc = store.get().location;
+      loadCurves(store.get().target, loc, seasons)
+        .then((d) => (d?.curves?.length || loc === chartLoc ? d : loadCurves(store.get().target, chartLoc, seasons)))
+        .then((d) => { curves = d; if (plot.isConnected) render(); }, () => { curves = { curves: [], failed: true }; if (plot.isConnected) render(); });
     },
   });
 }

@@ -7,8 +7,8 @@ import { tooltip } from "../../ui/floating.js";
 import { TILES, COLUMNS } from "../../features/LocationPicker.js";
 import { classifyHubGeo } from "../../geo/picker_geo.js";
 import { EU_GRID_PROPORTIONED, EU_TILES_PROPORTIONED, EU_TILES_PROPORTIONED_UK_SPLIT } from "../../geo/eu_tiles.js";
-import { LEVELS, fmtScore, fmtRel, relScaleFor, modelLocationsQuery } from "./model.js";
-import { loadDetails, loadPlaces } from "./data.js";
+import { LEVELS, fmtScore, fmtRel, relScaleFor, modelLocationsQuery, groupScoresQuery, rankHistory } from "./model.js";
+import { loadDetails, loadPlaces, loadGroups } from "./data.js";
 import { targetHorizons } from "../scope.js";
 import { s } from "./figures.js";
 import { seriesColor } from "../../chart/layout.js";
@@ -102,12 +102,31 @@ export function detail(row, base, { ctx, scope, baseline, goTo }) {
   renderMapKey(relScaleFor([]));
   const subs = h("div", { class: "sc-subs" });
   const facts = h("div", { class: "sc-facts" });
+  const rankSvg = s("svg", { class: "sc-rankfig", role: "img", "aria-label": "Rank over time" });
+  let rankLog = scope.scale === "log", rankResp;
+  const rankBtn = h("button", {
+    type: "button", class: "sc-fig-toggle", "aria-pressed": String(rankLog),
+    onclick: () => { rankLog = !rankLog; drawRankNow(); },
+  });
+  tooltip(rankBtn, "Rank by Relative WIS or Relative log WIS");
+  const drawRankNow = () => {
+    rankBtn.textContent = rankLog ? "Rel. log WIS" : "Rel. WIS";
+    rankBtn.setAttribute("aria-pressed", String(rankLog));
+    if (rankResp === undefined) return;
+    if (rankResp === null) return drawRank(rankSvg, [], { failed: true });
+    const slot = slotOf(store.get().sel, row.id);
+    // ranked among the leaderboard's rows (the selected models and the baseline), as its Rank column
+    const among = [...store.get().sel.selected, baseline || scope.baseline].filter(Boolean);
+    drawRank(rankSvg, rankHistory(rankResp, row.id, { log: rankLog, among }), { color: slot == null ? null : seriesColor(slot), goTo, log: rankLog });
+  };
+  drawRankNow();
 
   el.append(
-    block(["Anatomy", ...(hs.length ? [h("span", { class: "sc-sep", "aria-hidden": "true" }, "·"), shareBtn] : []), h("span", { class: "sc-block-sub" }, scope.horizons ? "all horizons" : "by horizon")], anatomy, key),
+    block(["Anatomy", ...(hs.length ? [h("span", { class: "sc-sep", "aria-hidden": "true" }, "·"), shareBtn] : []), h("span", { class: "sc-block-sub" }, [scope.horizons ? "all horizons" : "by horizon", scope.scale === "log" && "log scale"].filter(Boolean).join(" · "))], anatomy, key),
     block(["Coverage", h("span", { class: "sc-block-sub" }, "empirical vs nominal")], h("div", { class: "sc-cov-wrap" }, cov)),
     block(["Locations", h("span", { class: "sc-block-sub" }, "Rel. WIS · all places")], tiles, ...(mapKey ? [mapKey] : [])),
-    h("div", { class: "sc-block sc-wide" }, h("div", { class: "sc-block-title" }, "Submissions", h("span", { class: "sc-block-sub" }, scope.weeks || scope.phase ? "full season" : "in season")), subs),
+    block(["Rank", h("span", { class: "sc-sep", "aria-hidden": "true" }, "·"), rankBtn, h("span", { class: "sc-block-sub" }, "season to date")], h("div", { class: "sc-rank-wrap" }, rankSvg)),
+    h("div", { class: "sc-block sc-span2" }, h("div", { class: "sc-block-title" }, "Submissions"), subs),
     h("div", { class: "sc-block sc-wide" }, facts),
   );
 
@@ -163,6 +182,21 @@ export function detail(row, base, { ctx, scope, baseline, goTo }) {
       }));
     }, () => tiles.replaceChildren(h("span", { class: "sc-quiet" }, "Can't load locations")));
   } else tiles.append(h("span", { class: "sc-quiet" }, row.baseline ? "Baseline · 1.000 everywhere" : "–"));
+
+  // rank over time: each round's pairwise tournament (every model in scope, or the selected ones when the
+  // scores are among those), in the scope's places and horizons; ranks count the leaderboard's rows
+  if (scope.seasons.length) {
+    const st = store.get();
+    const models = scope.rank === "all" && !scope.fair ? "all" : [...st.sel.selected, baseline || scope.baseline, row.id];
+    const q = groupScoresQuery("reference_date", scope, {
+      target: st.target, models,
+      allSeasons: (manifest.seasons || []).map((x) => x.id),
+      availableHorizons: targetHorizons(manifest, st.target),
+    });
+    requestAnimationFrame(() => drawRank(rankSvg, null, {}));
+    loadGroups(q).then((resp) => { rankResp = resp; requestAnimationFrame(drawRankNow); },
+      () => { rankResp = null; requestAnimationFrame(drawRankNow); });
+  } else requestAnimationFrame(() => drawRank(rankSvg, [], {}));
 
   loadDetails(row.id).then((d) => {
     renderSubs(subs, d, scope, manifest, goTo);
@@ -227,11 +261,66 @@ function drawCoverage(svg, row, base, color) {
   line(row, "sc-line-solid is-emph");
 }
 
-/* one tick per hub round in the scoped seasons: full, partial (some locations), missing */
+/* rank on the season so far (the line: the leaderboard's tournament up to each round, rank 1 on top) and
+ * in each round's own tournament (dots); the axis spans only the ranks reached; a dot opens its round */
+function drawRank(svg, pts, { color, goTo, log = false, failed = false }) {
+  const w = svg.clientWidth || 240, hh = svg.clientHeight || 112;
+  svg.replaceChildren();
+  svg.setAttribute("viewBox", `0 0 ${w} ${hh}`);
+  const pad = { l: 28, r: 8, t: 6, b: 18 };
+  if (!pts?.length) {
+    svg.append(s("text", { x: w / 2, y: hh / 2, class: "sc-tick", "text-anchor": "middle", text: pts == null ? "Loading" : failed ? "Can't load" : "No scored rounds" }));
+    return;
+  }
+  const ranks = pts.flatMap((p) => [p.rank, p.cum]).filter((v) => v != null);
+  let lo = Math.min(...ranks), hi = Math.max(...ranks);
+  if (lo <= 3) lo = 1;
+  if (hi - lo < 4) hi = lo + 4;
+  const t0 = Date.parse(`${pts[0].date}T00:00:00Z`), t1 = Date.parse(`${pts.at(-1).date}T00:00:00Z`);
+  const X = linear([t0, Math.max(t1, t0 + 1)], [pad.l, w - pad.r]);
+  const Y = linear([lo, hi], [pad.t, hh - pad.b]);
+  const xOf = (p) => X(Date.parse(`${p.date}T00:00:00Z`));
+  const g = s("g", { class: "sc-axis" });
+  for (const v of [lo, Math.round((lo + hi) / 2), hi]) {
+    g.append(s("line", { x1: pad.l, x2: w - pad.r, y1: Y(v), y2: Y(v), class: "sc-grid" }));
+    g.append(s("text", { x: pad.l - 6, y: Y(v), class: "sc-tick", "text-anchor": "end", "dominant-baseline": "middle", text: `#${v}` }));
+  }
+  const MONF = new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" });
+  let lastM = "", lastX = -Infinity;
+  for (const p of pts) {
+    const m = MONF.format(Date.parse(`${p.date}T00:00:00Z`)), x = xOf(p);
+    if (m === lastM || x - lastX < 32) continue;
+    lastM = m; lastX = x;
+    g.append(s("text", { x, y: hh - 4, class: "sc-tick", "text-anchor": "middle", text: m }));
+  }
+  svg.append(g);
+  const metric = log ? "Rel. log WIS" : "Rel. WIS";
+  const style = color ? `stroke:${color}` : null;
+  const line = pts.filter((p) => p.cum != null);
+  if (line.length) {
+    svg.append(s("path", { d: line.map((p, i) => `${i ? "L" : "M"}${xOf(p).toFixed(1)},${Y(p.cum).toFixed(1)}`).join(""), class: "sc-line-solid is-emph", style }));
+    const last = line.at(-1);
+    svg.append(s("circle", { cx: xOf(last), cy: Y(last.cum), r: 2.5, class: "sc-pt-solid", style: color ? `fill:${color}` : null }));
+  }
+  // each round's own rank: a small dot, with a larger invisible target for hover and click
+  for (const p of pts) {
+    const g = s("g", { class: "sc-rank-pt", tabindex: "-1" });
+    g.append(s("circle", { cx: xOf(p), cy: Y(p.rank), r: 7, class: "sc-rank-hit" }), s("circle", { cx: xOf(p), cy: Y(p.rank), r: 2 }));
+    g.addEventListener("click", () => goTo?.({ date: p.date }));
+    tooltip(g, `${fmtIso(p.date)} · #${p.rank} of ${p.of} · ${metric} ${fmtRel(p.rel)}`);
+    svg.append(g);
+  }
+}
+
+/* one tick per hub round in every season the model submitted to (and the scoped ones), newest first:
+ * full, partial (some locations), missing. Three seasons show; the rest scroll. */
 function renderSubs(el, d, scope, manifest, goTo) {
   const label = (id) => manifest.seasonById.get(id)?.label || id;
-  const rows = (d.seasons || []).filter((x) => scope.seasons.includes(x.season)).sort((a, b) => b.season.localeCompare(a.season));
-  if (!rows.length) { el.replaceChildren(h("span", { class: "sc-quiet" }, "No rounds in scope")); return; }
+  const rows = (d.seasons || [])
+    .filter((x) => x.submitted_count > 0 || scope.seasons.includes(x.season))
+    .sort((a, b) => b.season.localeCompare(a.season));
+  if (!rows.length) { el.replaceChildren(h("span", { class: "sc-quiet" }, "No submissions")); return; }
+  el.classList.toggle("is-scroll", rows.length > 3);
   el.replaceChildren(...rows.map((x) => {
     const dates = [...(x.dates || [])].sort((a, b) => a.date.localeCompare(b.date));
     return h("div", { class: "sc-sub-row" },
@@ -239,9 +328,10 @@ function renderSubs(el, d, scope, manifest, goTo) {
       h("span", { class: "sc-ticks" }, dates.map((dt) => {
         const full = dt.submitted && dt.loc_info?.is_full_coverage !== false;
         const kind = !dt.submitted ? "is-missing" : full ? "is-full" : "is-partial";
-        const miss = dt.loc_info?.missing_locations?.length;
+        const miss = dt.loc_info?.missing_count ?? dt.loc_info?.missing_locations?.length;
         const b = h("button", { type: "button", class: ["sc-tick-mark", kind], "aria-label": fmtIso(dt.date), onclick: () => goTo({ date: dt.date }) });
-        tooltip(b, `${fmtIso(dt.date)} · ${!dt.submitted ? "missing" : full ? "submitted" : `${miss} locations missing`}`);
+        const li = dt.loc_info;
+        tooltip(b, `${fmtIso(dt.date)} · ${!dt.submitted ? "missing" : full ? "submitted" : `${li?.locations_count ?? "?"} of ${li?.total_locations ?? "?"} places (${miss} fewer than usual)`}`);
         return b;
       })),
       h("span", { class: "sc-sub-n mono" }, `${x.submitted_count}/${x.total_hub_rounds}`));

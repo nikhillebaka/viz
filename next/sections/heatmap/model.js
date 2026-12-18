@@ -22,7 +22,9 @@ export const AXIS_LABEL = Object.freeze({ location: "Locations", model: "Models"
  */
 const M = {
   relwis: { label: "Rel. WIS", api: "wis", kind: "rel" },
+  relwis_log: { label: "Rel. log WIS", api: "wis_log", kind: "rel", log: true },
   wis: { label: "WIS", api: "wis", kind: "lower" },
+  wis_log: { label: "log WIS", api: "wis_log", kind: "lower", log: true },
   wis_rate: { label: "WIS / 100k", api: "wis_rate", kind: "lower", countOnly: true },
   mae: { label: "MAE", api: "mae", kind: "lower" },
   cov95: { label: "95% coverage", api: "cov95", kind: "cov" },
@@ -76,7 +78,7 @@ export const waveView = (v) => (v.rows === "location" && v.cols === "date") || (
  */
 export function metricsFor(v, counts) {
   let ids;
-  if (modelAxis(v)) ids = ["relwis", "wis", "wis_rate", "mae", "cov95", "sharpness"];
+  if (modelAxis(v)) ids = ["relwis", "relwis_log", "wis", "wis_log", "wis_rate", "mae", "cov95", "sharpness"];
   else if (v.model === "truth") ids = ["rate", "count", "trend"];
   else ids = ["f_rate", "f_count", "error", "f_wis"];
   return ids.filter((id) => counts || !M[id].countOnly);
@@ -154,7 +156,8 @@ const fin = (x) => typeof x === "number" && Number.isFinite(x);
  *   base: Float64Array|null, inactive: object[], tone(r: number, c: number): { kind: "seq"|"div", t: number }|null,
  *   count: number }}
  *   rows/cols: [{ key, group }] in display order (group changes where a wider gap goes). values: row-major,
- *   NaN = no value. base: the baseline's WIS per cell (Rel. WIS only).
+ *   NaN = no value. base: the reference WIS per cell (Rel. WIS only): the baseline's, or where it has
+ *   none the slice's geometric mean (pooled[i] = 1 for those cells).
  */
 export function buildGrid(resp, v, o = {}) {
   const metric = M[v.metric] || M.wis;
@@ -176,21 +179,34 @@ export function buildGrid(resp, v, o = {}) {
   rowKeys = rowKeys.filter(keep(v.rows));
   colKeys = colKeys.filter(keep(v.cols));
 
-  // relative WIS: each cell over the baseline's cell in the same slice
+  // relative WIS: each cell over the baseline's cell in the same slice. Where the baseline has no forecast
+  // in a slice (a 4-week baseline at 5+ weeks, next to season-long models), over the geometric mean of the
+  // slice's models instead ("vs field"), when at least two have one
   let relBase = null;
   let get = at;
+  const poolRef = new Map(); // slice key → geometric mean of its models' cells
   if (metric.kind === "rel") {
     const b = o.baseline;
     const onRows = v.rows === "model";
     const has = onRows ? ri.has(b) : ci.has(b);
-    if (has) {
-      get = (rk, ck) => {
-        const base = onRows ? at(b, ck) : at(rk, b);
-        const x = at(rk, ck);
-        return base > 0 && fin(x) ? x / base : NaN;
-      };
-    } else get = () => NaN;
-    relBase = { onRows, b, has };
+    const models = onRows ? [...ri.keys()] : [...ci.keys()];
+    const pool = (slice) => {
+      if (poolRef.has(slice)) return poolRef.get(slice);
+      const xs = models.map((m) => (onRows ? at(m, slice) : at(slice, m))).filter((x) => x > 0);
+      const g = xs.length >= 2 ? Math.exp(xs.reduce((a, x) => a + Math.log(x), 0) / xs.length) : NaN;
+      poolRef.set(slice, g);
+      return g;
+    };
+    const refAt = (rk, ck) => {
+      const slice = onRows ? ck : rk;
+      const base = has ? (onRows ? at(b, ck) : at(rk, b)) : NaN;
+      return base > 0 ? { v: base, kind: "baseline" } : { v: pool(slice), kind: "pool" };
+    };
+    get = (rk, ck) => {
+      const ref = refAt(rk, ck), x = at(rk, ck);
+      return ref.v > 0 && fin(x) ? x / ref.v : NaN;
+    };
+    relBase = { onRows, b, has, refAt };
   }
 
   const cmpReg = (a, b) => {
@@ -241,12 +257,18 @@ export function buildGrid(resp, v, o = {}) {
   const rows = rowKeys.map((key) => ({ key, group: rg(key) }));
   const cols = colKeys.map((key) => ({ key, group: cg(key) }));
 
-  // the base WIS per cell, for the readout
-  let base = null;
-  if (relBase?.has) {
+  // the reference WIS per cell, for the readout, and which cells are over the field rather than the baseline
+  let base = null, pooled = null;
+  if (relBase) {
     base = new Float64Array(nR * nC);
-    for (let r = 0; r < nR; r++) for (let c = 0; c < nC; c++) base[r * nC + c] = relBase.onRows ? at(relBase.b, colKeys[c]) : at(rowKeys[r], relBase.b);
+    pooled = new Uint8Array(nR * nC);
+    for (let r = 0; r < nR; r++) for (let c = 0; c < nC; c++) {
+      const ref = relBase.refAt(rowKeys[r], colKeys[c]);
+      base[r * nC + c] = ref.v;
+      pooled[r * nC + c] = ref.kind === "pool" && fin(values[r * nC + c]) ? 1 : 0;
+    }
   }
+  const anyPooled = !!pooled && pooled.some((x) => x);
 
   // tones: magnitudes over [0, max] (or the row's [min, max] when scaled per row); scores diverge
   const absMax = (xs) => { let m = 0; for (const x of xs) if (fin(x)) m = Math.max(m, Math.abs(x)); return m; };
@@ -282,9 +304,9 @@ export function buildGrid(resp, v, o = {}) {
   for (const x of values) if (fin(x)) count++;
   // what the colours mean, for the legend: the ramp's kind and the values at its ends (and middle)
   const legend = v.scale === "row" ? { kind: "seq", lo: "Low", hi: "High", note: "each row its own scale" }
-    : metric.kind === "rel" ? { kind: "div", lo: "½× · better", mid: "1.000", hi: "2× · worse", note: "vs baseline" }
+    : metric.kind === "rel" ? { kind: "div", lo: "½× · better", mid: "1.000", hi: "2× · worse", note: anyPooled ? "vs baseline · ringed: vs field" : "vs baseline" }
     : metric.kind === "cov" ? { kind: "div", lo: "over 95%", mid: "95%", hi: "75% or less" }
     : metric.kind === "signed" ? { kind: "div", lo: v.metric === "trend" ? -50 : -gMax, mid: 0, hi: v.metric === "trend" ? 50 : gMax }
     : { kind: "seq", lo: 0, hi: gMax };
-  return { rows, cols, values, meta, base, inactive: resp.inactive_models || [], tone, count, legend };
+  return { rows, cols, values, meta, base, pooled, inactive: resp.inactive_models || [], tone, count, legend };
 }

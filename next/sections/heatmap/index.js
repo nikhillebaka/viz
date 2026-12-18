@@ -1,7 +1,7 @@
 /* The heatmap section: rows × columns × metric over the shared scope, drawn on one canvas in the score
  * colors. Hover a cell for its numbers; click it to show that forecast on the chart (location, date and
  * model), then the page scrolls up to the chart. Pure logic is in model.js. */
-import { scopeOf, seasonWeekOf, startYearOf, targetHorizons } from "../scope.js";
+import { scopeOf, seasonWeekOf, startYearOf, targetHorizons, modelHorizons } from "../scope.js";
 import { onThemeChange, cssColor, reducedMotion } from "../../lib/dom.js";
 import { valueFormat, fmtDay, fmtLong, horizonUnit, horizonText } from "../../lib/format.js";
 import { parseIso } from "../../lib/scale.js";
@@ -67,7 +67,7 @@ export function mount(el, ctx) {
       isDefault: () => view.model === "truth", onSelect: (model) => setView({ model }) }),
     horizon: fragment({ label: "Horizon", title: "Horizon", items: () => {
       const tMeta = manifest.targetById.get(store.get().target);
-      return targetHorizons(manifest, store.get().target).map((x) => ({ value: x, label: horizonText(x, tMeta), short: horizonText(x, tMeta, { short: true }) }));
+      return horizonChoices().map((x) => ({ value: x, label: horizonText(x, tMeta), short: horizonText(x, tMeta, { short: true }) }));
     },
       value: () => view.horizon, isDefault: () => view.horizon === 1, onSelect: (horizon) => setView({ horizon }) }),
     metric: fragment({ label: "Metric", title: "Metric", items: () => metricsFor(view, counts()).map((m) => ({ value: m, label: METRICS[m].label })),
@@ -81,8 +81,14 @@ export function mount(el, ctx) {
   const swap = action("⇄", "Swap rows and columns", () => { view = swapView(view, counts()); save(); syncLine(); load(); });
   swap.classList.add("v-push");
 
+  // the horizons the shown model has forecast (non-negative), else every horizon the target's forecasts have
+  function horizonChoices() {
+    const t = store.get().target;
+    const own = view.model && view.model !== "truth" ? modelHorizons(manifest, view.model, t).filter((x) => x >= 0) : [];
+    return own.length ? own : targetHorizons(manifest, t);
+  }
   function syncLine() {
-    const avail = targetHorizons(manifest, store.get().target);
+    const avail = horizonChoices();
     if (avail.length && !avail.includes(view.horizon)) {
       view = { ...view, horizon: avail.includes(1) ? 1 : avail[0] };
     }
@@ -131,15 +137,16 @@ export function mount(el, ctx) {
       return;
     }
     const p = requestFor(view, { target: s.target, seasons: sc.seasons, place: sc.place, locationAbbr: P.abbrOf(s.location), models });
-    // the evaluation window, so every view (models × places too) scores what the scope line says
+    // the evaluation window, so every view (models × places too) scores what the scope line says. Score
+    // views take it as the leaderboard does: weeks and phase pick each forecast's target week (the server
+    // filters), "Selected date" the one round. Value views (observed, one model's forecasts) show dates, so
+    // the week range trims their date axis instead (rebuild)
     if (sc.horizons) p.horizons = sc.horizons.join(",");
-    if (sc.weeks) {
-      const rounds = sc.seasons.flatMap((id) => (manifest.seasonById.get(id)?.rounds || []).filter((iso) => {
-        const w = seasonWeekOf(startYearOf(id), parseIso(iso));
-        return w >= sc.weeks[0] && w <= sc.weeks[1];
-      }));
-      p.dates = rounds.join(",") || "none";
+    if (modelAxis(view)) {
+      if (sc.weeks) p.weeks = `${sc.weeks[0]}-${sc.weeks[1]}`;
+      if (sc.phase) p.phase = sc.phase;
     }
+    if (sc.round) p.dates = sc.round;
     const key = query(p);
     if (key === reqKey && resp && !force) { if (soft && grid) redraw(); else rebuild(); return; }
     reqKey = key;
@@ -174,7 +181,7 @@ export function mount(el, ctx) {
     const ids = [...(resp.y_keys || []), ...(resp.x_keys || [])];
     hover = null; cursor.hidden = true; readout.hide();
     grid = buildGrid(resp, view, {
-      baseline: sc.baseline || baseId(), weeks: sc.weeks, weekOf, horizons: sc.horizons,
+      baseline: sc.baseline || baseId(), weeks: modelAxis(view) ? null : sc.weeks, weekOf, horizons: sc.horizons,
       region: regionOf,
       population: (a) => (P.byAbbr.get(a) || manifest.locationById.get(a))?.population,
       season: (iso) => manifest.seasonOf(iso),
@@ -230,7 +237,7 @@ export function mount(el, ctx) {
     if (!fin(x)) return "–";
     const vf = valueFormat(manifest.targetById.get(store.get().target));
     switch (id) {
-      case "relwis": return x.toFixed(3);
+      case "relwis": case "relwis_log": case "wis_log": return x.toFixed(3);
       case "wis_rate": case "rate": case "f_rate": return x.toFixed(2);
       case "cov95": return `${Math.round(x)}%`;
       case "trend": return `${x > 0 ? "+" : ""}${x.toFixed(1)}%`;
@@ -283,6 +290,11 @@ export function mount(el, ctx) {
       const fill = t.kind === "div" ? diverging(t.t) : sequential(t.t);
       g.fillStyle = fill;
       g.fillRect(L.xs[c], L.ys[r], cw, ch);
+      if (grid.pooled?.[r * L.nC + c]) { // over the field, not the baseline: a thin inner ring
+        g.strokeStyle = inkOn(fill); g.globalAlpha = 0.45; g.lineWidth = 1;
+        g.strokeRect(L.xs[c] + 1.5, L.ys[r] + 1.5, cw - 3, ch - 3);
+        g.globalAlpha = 1;
+      }
       if (showNums) {
         g.font = `${Fo.axis}px ${Fo.mono}`; g.fillStyle = inkOn(fill); g.textAlign = "center";
         g.fillText(fmtMetric(view.metric, grid.values[r * L.nC + c]), L.xs[c] + cw / 2, L.ys[r] + ch / 2 + 0.5);
@@ -399,7 +411,11 @@ export function mount(el, ctx) {
     const x = grid.values[r * lay.nC + c];
     const vf = valueFormat(manifest.targetById.get(store.get().target));
     const rows = [[METRICS[view.metric].label, fmtMetric(view.metric, x)]];
-    if (grid.base) rows.push(["WIS", fmtMetric("wis", x * grid.base[r * lay.nC + c])], ["Baseline WIS", fmtMetric("wis", grid.base[r * lay.nC + c]), true]);
+    if (grid.base) {
+      const pooled = !!grid.pooled?.[r * lay.nC + c];
+      const lg = METRICS[view.metric].log, w = lg ? "wis_log" : "wis", wl = lg ? "log WIS" : "WIS";
+      rows.push([wl, fmtMetric(w, x * grid.base[r * lay.nC + c])], [`${pooled ? "Field" : "Baseline"} ${wl}`, fmtMetric(w, grid.base[r * lay.nC + c]), true]);
+    }
     if (fin(m.median)) rows.push(["Forecast", vf.value(m.median)]);
     if (fin(m.q025) && fin(m.q975)) rows.push(["95%", `${vf.value(m.q025)}–${vf.value(m.q975)}`, true]);
     if (fin(m.truth) && view.metric !== "count") rows.push(["Observed", vf.value(m.truth)]);

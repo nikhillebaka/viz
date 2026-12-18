@@ -222,9 +222,10 @@ ${FIG}
 <p>Each row is a model, sorted by ${L("relative-wis", "relative WIS")} by default: lower is better, and the baseline reads 1.000. Click a row for that model's details: per-horizon scores, small plots, its team and method. Below the table, <b>Calibration</b> asks whether intervals are honest, <b>Horizon</b> how scores change with lead time, and <b>Anatomy</b> what WIS is made of. The ↓ menu exports CSV, TSV or JSON, or copies the equivalent command.</p>
 <p>The default columns are <b>Rel. WIS</b> (pairwise tournament), <b>WIS</b> (mean), <b>MAE</b>, <b>50%</b> and <b>95%</b> coverage, and <b>N</b> (forecasts scored). Optional columns:</p>
 <ul>
-<li><b>vs base</b>: ${F("(WIS<sub>m</sub> − WIS<sub>base</sub>) / WIS<sub>base</sub>")} on tasks shared with the baseline.</li>
-<li><b>Wins</b>: rounds with the lowest mean WIS among the selected models and baseline, on the tasks all of them forecast that round; ties count for each.</li>
-<li><b>/100k</b>, <b>Width</b> (mean 95% width) and <b>80%</b> coverage.</li>
+<li><b>Wk wins</b>: rounds with the lowest mean WIS among the selected models and baseline, on the tasks all of them forecast that round; ties count for each.</li>
+<li><b>Place wins</b>: places where the model had the lowest relative WIS among the selected models and baseline (pairwise within each place, so a model isn't rewarded for skipping hard weeks; on the log scale, relative log WIS). Hover to see which places.</li>
+<li><b>/100k</b>, <b>Width</b> (mean 95% width) and <b>80%</b> coverage (placed between 50% and 95%).</li>
+<li><b>Bias</b>: WIS's overprediction against its underprediction as one number, (over − under) ÷ (over + under): +1 when every miss was too high, −1 when every miss was too low, 0 balanced. Sorting puts the most balanced first.</li>
 <li><b>0–3 wk</b>: the ratio of mean WIS to the baseline's at each horizon.</li>
 </ul>
 <p>When a categorical ${L("pmf", "PMF target")} is active, Scores automatically switches to <b>Rel. RPS</b> (or Log loss), <b>RPS</b>, <b>Log loss</b>, <b>Brier</b>, and <b>Mode hit</b> while preserving Dates, Places, Horizons and Baseline filters. The Metric menu also holds the ${L("log-scale", "scale")}, ${L("shared-tasks", "shared tasks")} and the ranking pool.</p>` },
@@ -253,8 +254,8 @@ ${EQ("θ<sub>m,m′</sub> = mean<sub>S</sub>(WIS<sub>m</sub>) / mean<sub>S</sub>
       body: `<p>On the natural scale, the busiest weeks and biggest places dominate an average: an error of 500 in a peak week outweighs a dozen good forecasts in small states. The <b>log scale</b> scores forecasts on the logarithm of the counts, so being 20% off counts about the same everywhere. Natural answers "who was best when numbers were largest?"; log answers "who got the shape right everywhere?"</p>
 <p>Observation and every quantile are transformed ${F("x ↦ ln(max(x, 0) + 1)")} before scoring (Bosse et al., 2023); WIS, MAE and the tournament are then computed as usual. Coverage doesn't change (the transform is monotone). Log WIS behaves like a relative error, roughly comparable across places; the +1 keeps zeros defined and damps very small counts.</p>` },
     { id: "mae-width", title: "MAE, width and per 100k",
-      body: `<p><b>MAE</b> is the average distance between the median and the truth: the accuracy of the middle guess alone, ignoring the intervals. <b>Width</b>, also called sharpness, is how wide the 95% interval is on average: narrow is good only if coverage holds. <b>Per 100k</b> divides WIS by population so states of different sizes can be compared. <b>vs base</b> is the plain percentage difference from the baseline's WIS.</p>
-<p>In symbols: ${F("MAE = mean |y − q<sub>0.5</sub>|")} · ${F("Width = mean (q<sub>0.975</sub> − q<sub>0.025</sub>)")} · ${F("WIS/100k = WIS ÷ population × 100,000")} (count targets only, not rates or proportions) · ${F("vs base = (WIS<sub>m</sub> − WIS<sub>base</sub>) / WIS<sub>base</sub> × 100%")} on the tasks the model shares with the baseline, a direct comparison rather than the tournament.</p>` },
+      body: `<p><b>MAE</b> is the average distance between the median and the truth: the accuracy of the middle guess alone, ignoring the intervals. <b>Width</b>, also called sharpness, is how wide the 95% interval is on average: narrow is good only if coverage holds. <b>Per 100k</b> divides WIS by population so states of different sizes can be compared.</p>
+<p>In symbols: ${F("MAE = mean |y − q<sub>0.5</sub>|")} · ${F("Width = mean (q<sub>0.975</sub> − q<sub>0.025</sub>)")} · ${F("WIS/100k = WIS ÷ population × 100,000")} (count targets only, not rates or proportions).</p>` },
     { id: "coverage", title: "Coverage and calibration",
       body: `<p>Coverage asks whether a model's intervals are honest. Of all the times it drew a 95% interval, the truth should have landed inside about 95% of the time; for 50% intervals, about half. Lower than promised means the model was too confident, its bands too narrow. Higher means it was too cautious, its bands wider than needed. The Calibration figure under Scores plots each interval level against how often the truth was actually inside: a well-calibrated model follows the diagonal.</p>
 ${FIG}
@@ -268,15 +269,16 @@ ${FIG}
       body: `<p>By default each model is scored on every forecast it made in scope. If a model skipped the hardest weeks, its average looks better than it deserves. <b>Shared only</b> keeps just the forecasts every compared model made, so all are scored on the same weeks and places. It's the fairest comparison, at the cost of fewer forecasts: one model that joined late shrinks everyone's set. When the selected models have no single task in common, viz falls back to the largest overlapping subset of at least two models and shows a notice naming any excluded models.</p>
 <p>Precisely, ${F("S = ∩<sub>m</sub> S<sub>m</sub>")} over (reference_date, location, horizon) for the models in the ranking pool and the baseline (<code>fair=True</code> on the command line). Without it, scoring is unconstrained and the ${L("relative-wis", "tournament")} adjusts for differences in coverage pair by pair.</p>` },
     { id: "eval-window", title: "Evaluation window",
-      body: `<p>The scope line decides which forecasts are scored. <b>Dates</b>: one or more seasons (following the chart's season by default), a week range dragged across the seasons' curves, and a phase: before the peak, around it, or after it. <b>Horizons</b>: which lead times count, all four by default. <b>Places</b>: all states pooled, the US, or one place. A forecast counts when the week it forecast falls in the window. Try the peak phase to see who did well when it mattered most: models often agree in quiet weeks and part ways at turning points.</p>
-<p>The window applies to <code>target_end_date</code>. Week ranges use season weeks (week 1 = MMWR week 31), so the same stretch is taken from every season.</p>
+      body: `<p>The scope line decides which forecasts are scored. <b>Dates</b>: one or more seasons (following the chart's season by default), a week range dragged across the seasons' curves, and a phase: before the peak, around it, or after it. <b>Horizons</b>: which lead times count, all of them by default. Where long-term models (marked <b>L</b>, forecasting the rest of the season) sit beside short-range ones, as on MetroCast, the Horizons popover adds Short-term and Long-term; past the baseline's last horizon, relative scores are taken against the field (the geometric mean of the models there) and the Heatmap rings those cells. <b>Places</b>: all states pooled, the US, or one place. A forecast counts when the week it forecast falls in the window, whichever round made it: the dates are the weeks being predicted, not the days forecasts were made. Scores, Heatmap and the model page all read the window this way.</p>
+<p>The last chip in the Seasons row (<b>Dec 19 only</b>) scores just the round on the chart: the forecasts on the fan, at every horizon with observed data so far. It follows the chart as you step through rounds; phase and weeks step away while it's on.</p>
+<p>Try the peak phase to see who did well when it mattered most: models often agree in quiet weeks and part ways at turning points. The window applies to <code>target_end_date</code>. Week ranges use season weeks (week 1 = MMWR week 31), so the same stretch is taken from every season.</p>
 <p><b>Peak</b>: for each location and season, the contiguous run of weeks around the season maximum where observed values stay at or above 60% of it (typically 3–6 weeks); <b>pre-peak</b> and <b>post-peak</b> are the weeks either side. A season whose highest week is still among its latest observations hasn't peaked, so all its weeks are pre-peak. With All states each state uses its own phases; the curves in the Dates popover show the national one for orientation.</p>
 <p>States and the US are scored separately because national counts (tens of thousands a week) would swamp state errors; All states pools the states.</p>` },
   ] },
 
   { title: "Views", topics: [
     { id: "heatmap", title: "Heatmap",
-      body: `<p>The heatmap shows many numbers at once as a grid of colored cells. Choose what the rows and columns are (places, weeks, models or horizons) and what the color means: observed values, a model's forecasts, or a score. Places × weeks of observed values shows the season sweeping across the country; models × places of relative WIS shows where each model is strong. For scores, blue is better and orange worse; for values, stronger color is more. Hover a cell for its number.</p>
+      body: `<p>The heatmap shows many numbers at once as a grid of colored cells. Choose what the rows and columns are (places, weeks, models or horizons) and what the color means: observed values, a model's forecasts, or a score. Places × weeks of observed values shows the season sweeping across the country; models × places of relative WIS shows where each model is strong; each score also comes on the log scale (Rel. log WIS, log WIS). For scores, blue is better and orange worse; for values, stronger color is more. Hover a cell for its number.</p>
 <p>The axes can be Locations × Weeks or Models; Models × Locations, Weeks or Horizons; Weeks × Locations or Models; Horizons × Models. Scores: Rel. WIS (ratio to the baseline), WIS, WIS/100k, MAE, 95% coverage, Sharpness. Values: Observed, Per 100k, Weekly change ${F("(y<sub>t</sub> − y<sub>t−1</sub>) / y<sub>t−1</sub>")}, Forecast, Forecast/100k, Error (median − observed).</p>
 <p>Places sort by HHS region; by peak week, ${F("argmax<sub>t</sub> y<sub>t</sub>")} with ties by size, which lays the wave out as a diagonal; highest first; population; or A–Z. Models sort best first or A–Z. <b>Per row</b> scaling maps each row to [0, 1], ${F("v′ = (v − min) / (max − min)")}, to compare timing across places of very different size.</p>
 <p>HHS regions: 1 CT ME MA NH RI VT · 2 NJ NY PR VI · 3 DE DC MD PA VA WV · 4 AL FL GA KY MS NC SC TN · 5 IL IN MI MN OH WI · 6 AR LA NM OK TX · 7 IA KS MO NE · 8 CO MT ND SD UT WY · 9 AZ CA HI NV AS GU MP · 10 AK ID OR WA.</p>` },
@@ -375,6 +377,7 @@ const GLOSSARY = [
   ["Anatomy", "WIS split into dispersion, over- and underprediction.", "wis-anatomy"],
   ["As reported", "The target data as published on the round, before revisions.", "as-reported"],
   ["Baseline", "The plain reference forecast; relative scores divide by it.", "focus-baseline"],
+  ["Bias", "Overprediction against underprediction, from −1 (too low) to +1 (too high).", "scores"],
   ["Briefing", "Place-first multi-hub report combining ensemble outlooks with external surveillance and outbreak feeds.", "briefings"],
   ["Brier score", "Mean squared probability error across discrete PMF categories.", "pmf"],
   ["Calibration", "Whether intervals contain the truth as often as they claim.", "coverage"],
@@ -398,6 +401,7 @@ const GLOSSARY = [
   ["Interval", "A range expected to contain the truth with a stated probability.", "intervals"],
   ["Log loss", "Negative natural log probability assigned to the realized category.", "pmf"],
   ["Log scale", "Scores on ln(y + 1), weighing relative rather than absolute errors.", "log-scale"],
+  ["Long-term model", "Forecasts the rest of the season, not just the next few weeks; marked L.", "eval-window"],
   ["MAE", "Mean absolute error of the median.", "mae-width"],
   ["Median", "The 0.5 quantile: the model's middle guess.", "intervals"],
   ["Miss", "An observed week outside the focused model's interval.", "intervals"],
@@ -415,6 +419,7 @@ const GLOSSARY = [
   ["Peak phase", "The weeks around the season maximum at or above 60% of it.", "eval-window"],
   ["Peak week, peak size", "Season targets: when the season peaks and how high.", "peaks"],
   ["Per 100k", "Divided by population, times 100,000.", "mae-width"],
+  ["Place wins", "Places in which a model had the lowest relative WIS.", "scores"],
   ["PMF", "Probability mass function across discrete categorical outcomes.", "pmf"],
   ["Pool present", "Combine uses whichever members forecast a task.", "ensembles"],
   ["Provisional peak", "The highest week so far, which may still be beaten.", "peaks"],
@@ -433,12 +438,11 @@ const GLOSSARY = [
   ["Task", "One round × place × horizon.", "forecast-hubs"],
   ["Trajectories", "Joint multi-week sample paths preserving temporal correlation.", "trajectories"],
   ["Underprediction", "The part of WIS from forecasts below the truth.", "wis-anatomy"],
-  ["vs base", "Percent difference from the baseline's WIS on shared tasks.", "mae-width"],
   ["VZB1", "Streaming gzipped binary Hubverse bundle format used by in-browser web uploads.", "web-workspaces"],
   ["WHO DON", "World Health Organization Disease Outbreak News situation reports for DRC Ebola.", "briefings"],
   ["Width", "Mean width of the 95% interval (sharpness).", "mae-width"],
   ["Width rulers", "Each model's last-week intervals side by side.", "intervals"],
-  ["Wins", "Rounds in which a model had the lowest WIS.", "scores"],
+  ["Wk wins", "Rounds in which a model had the lowest WIS.", "scores"],
   ["WIS", "Weighted interval score: the main accuracy score; lower is better.", "wis"],
 ];
 

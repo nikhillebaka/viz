@@ -277,12 +277,16 @@ button.c-section-title:hover { color: var(--ink-secondary); }
 .c-link { font-weight: var(--weight-medium); color: var(--accent); }
 .c-link:hover { text-decoration: underline; }
 
-/* ---------- tooltip: solid (it may sit on glass, and glass never sits on glass) ---------- */
+/* ---------- tooltip: solid (it may sit on glass, and glass never sits on glass) ----------
+ * as wide as its text, up to the cap, past which the text wraps inside it in even lines (floating.js then
+ * narrows the box to the longest line): the padding is the same on every side, whatever the text.
+ * width: max-content keeps a tip near the screen's edge from being squeezed */
 .c-tooltip {
   position: fixed; z-index: var(--z-tooltip); left: 0; top: 0;
-  max-width: var(--menu-max-width); padding: var(--space-4) var(--space-8);
+  box-sizing: border-box; width: max-content; max-width: min(var(--menu-max-width), calc(100vw - 2 * var(--gap)));
+  padding: var(--space-4) var(--space-8);
   border-radius: var(--radius-tag); background: var(--surface-raised); box-shadow: var(--shadow-raised);
-  font-size: var(--text-small); line-height: 1.4; white-space: nowrap; color: var(--ink-primary);
+  font-size: var(--text-small); line-height: 1.4; white-space: normal; overflow-wrap: anywhere; text-wrap: balance; color: var(--ink-primary);
   pointer-events: none; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out);
 }
 .c-tooltip.show { opacity: 1; }

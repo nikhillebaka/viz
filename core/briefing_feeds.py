@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 import re
 import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -3030,6 +3032,64 @@ _FEED_INCREMENTAL: Dict[str, Callable[[Callable[[str, int], bytes], Optional[str
 }
 
 
+def _fetch_feed(fid: str, http_get: Callable[[str, int], bytes], since: Optional[str]) -> Tuple[pl.DataFrame, Optional[str]]:
+    """One feed's (frame, partial error), fetched and parsed in this process."""
+    if fid in _FEED_INCREMENTAL:
+        return _FEED_INCREMENTAL[fid](http_get, since)
+    return _FEED_CHECKED_FETCHERS[fid](http_get)
+
+
+# The real refresh fetches and parses each feed in a short-lived child process (VIZ_FEED_ISOLATE=0 turns this off).
+# Parsing is CPU-bound Python (json, csv, per-row loops) and holds the GIL; run on the HTTP server's threads, four
+# parsers starved every request thread for the whole refresh, and handlers that make many file syscalls (each one
+# a GIL handoff) took tens of seconds. The child writes the frame as Parquet, which is how feeds are cached anyway.
+_ISOLATE_FETCH = os.environ.get("VIZ_FEED_ISOLATE", "1").strip().lower() not in ("0", "false", "off", "no")
+_CHILD_CODE = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from core._bootstrap import ensure_viz_package; ensure_viz_package(); "
+    "from viz.core.briefing_feeds import _fetch_feed_child; _fetch_feed_child(*sys.argv[2:])"
+)
+
+
+class FeedFetchError(RuntimeError):
+    """A feed fetch that failed in the child process; its message is the child's exception text."""
+
+
+def _fetch_feed_child(fid: str, since: str, out_dir: str) -> None:
+    """Child-process entry point: fetch one feed, write feed.parquet and result.json into out_dir."""
+    out = Path(out_dir)
+    result: Dict[str, Any] = {"error": None, "partial": None}
+    try:
+        df, partial = _fetch_feed(fid, _default_http_get, since or None)
+        result["partial"] = partial
+        df.write_parquet(out / "feed.parquet")
+    except Exception as exc:
+        result["error"] = str(exc)
+    (out / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+def _fetch_feed_isolated(fid: str, since: Optional[str]) -> Tuple[pl.DataFrame, Optional[str]]:
+    """`_fetch_feed` with the default fetcher, run in a child process; raises like the in-process call."""
+    from viz.core.paths import APP_DIR
+
+    with tempfile.TemporaryDirectory(prefix=f"viz-feed-{fid}-") as td:
+        proc = subprocess.run(
+            [sys.executable, "-c", _CHILD_CODE, str(APP_DIR), fid, since or "", td],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+        )
+        for line in (proc.stderr or "").splitlines()[-20:]:
+            if line.strip():
+                logger.info("Briefing feed %s: %s", fid, line)
+        res_path = Path(td) / "result.json"
+        if proc.returncode != 0 or not res_path.is_file():
+            tail = next((ln for ln in reversed((proc.stderr or "").splitlines()) if ln.strip()), "")
+            raise FeedFetchError(f"fetch process exited with code {proc.returncode}: {tail}".strip())
+        res = json.loads(res_path.read_text(encoding="utf-8"))
+        if res.get("error") is not None:
+            raise FeedFetchError(res["error"])
+        return pl.read_parquet(Path(td) / "feed.parquet"), res.get("partial")
+
+
 _FEED_FETCHERS: Dict[str, Callable[[Callable[[str, int], bytes]], pl.DataFrame]] = {
     "cdc_nwss": fetch_cdc_nwss,
     "cdc_cfa_rt": fetch_cdc_cfa_rt,
@@ -3298,12 +3358,14 @@ class BriefingFeedStore:
         results: Dict[str, Tuple[Optional[pl.DataFrame], Optional[str], Optional[str]]] = {}
         if to_fetch:
             workers = min(4, len(to_fetch))
+            isolate = _ISOLATE_FETCH and self._fetcher is _default_http_get
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                fut_map = {
-                    (pool.submit(_FEED_INCREMENTAL[fid], self._fetcher, self._cached_latest(fid, feeds_meta.get(fid) or {}))
-                     if fid in _FEED_INCREMENTAL else pool.submit(_FEED_CHECKED_FETCHERS[fid], self._fetcher)): fid
-                    for fid in to_fetch
-                }
+                fut_map = {}
+                for fid in to_fetch:
+                    since = self._cached_latest(fid, feeds_meta.get(fid) or {}) if fid in _FEED_INCREMENTAL else None
+                    fut = (pool.submit(_fetch_feed_isolated, fid, since) if isolate
+                           else pool.submit(_fetch_feed, fid, self._fetcher, since))
+                    fut_map[fut] = fid
                 for fut in as_completed(fut_map):
                     fid = fut_map[fut]
                     try:

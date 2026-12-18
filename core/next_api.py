@@ -25,7 +25,9 @@ import polars as pl
 
 from viz.core.baselines import build_manifest_baselines
 from viz.core.calendar import parse_iso_date
+from viz.core.data_loader import consistent_models_view
 from viz.core.overlay import current_overlay
+from viz.core.parallel import ordered_map
 
 logger = logging.getLogger("viz.next")
 
@@ -243,6 +245,10 @@ class NextData:
         return out
 
     def manifest(self) -> Dict[str, Any]:
+        with consistent_models_view():  # one look at the model folders for the whole payload
+            return self._manifest()
+
+    def _manifest(self) -> Dict[str, Any]:
         loader, config = self.loader, self.config
         models = loader.scan_models()
         mtime = loader._compute_models_mtime()
@@ -310,6 +316,24 @@ class NextData:
             for key, forms in spellings.items()
         }
 
+        # what each model's forecasts contain (horizons per target), read from its own table: a hub's
+        # task config can't tell a season-long model from a 4-week one
+        def _profile(mid: str) -> Optional[Dict[str, Any]]:
+            try:
+                return loader.model_data_profile(mid)
+            except Exception as exc:
+                logger.debug("profile %s: %s", mid, exc)
+                return None
+
+        mids = list(models.keys())
+        profiles = dict(zip(mids, ordered_map(_profile, mids)))
+        data_h: Dict[str, set] = {}
+        for prof in profiles.values():
+            for t, tv in ((prof or {}).get("targets") or {}).items():
+                data_h.setdefault(t, set()).update(tv.get("horizons") or [])
+        for t_obj in target_meta:
+            t_obj["data_horizons"] = sorted(data_h.get(t_obj["id"], ()))
+
         model_list = []
         hub_ens_by_id: Dict[str, bool] = {}
         for mid, info in models.items():
@@ -347,6 +371,12 @@ class NextData:
                 ),
                 "inputs": meta["inputs"],
                 "name": meta["name"],
+                # per target: every horizon the model has forecast, and the newest season's
+                "horizons": {t: tv["horizons"] for t, tv in ((profiles.get(mid) or {}).get("targets") or {}).items()},
+                "horizons_latest": {
+                    t: tv["by_season"][max(tv["by_season"])]
+                    for t, tv in ((profiles.get(mid) or {}).get("targets") or {}).items() if tv.get("by_season")
+                },
             })
 
         agg_ids = geo.aggregate_locations_in_scope()

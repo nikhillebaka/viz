@@ -8,7 +8,8 @@ export const DEFAULT_SCOPE = Object.freeze({
   seasons: null,   // null: follow the chart's season. Else an array of season ids
   weeks: null,     // null: every week. Else [a, b], season weeks 1..53 (week 1 = MMWR week 31), applied to each season
   phase: null,     // null (full) | "pre" | "peak" | "post"
-  horizons: null,  // null: all. Else an array of horizons (0..3)
+  round: null,     // null: every forecast round in scope | "chart": only the round the fan chart shows
+  horizons: null,  // null: all. Else an array of horizons (as the target's forecasts have them)
   place: "all",    // "all" (every state, pooled) | "US" | "current" (the chart's location)
   fair: false,     // score only the forecasts every selected model shares
   baseline: null,  // null: the hub's baseline. Else a model id
@@ -30,32 +31,80 @@ export function hasUsLocation(manifest) {
   return hasArr ? manifest.locations.some((loc) => (loc?.id ?? loc) === "US") : false;
 }
 
+const tMetaOf = (manifest, targetId) => {
+  const id = targetId || manifest?.default_target || manifest?.targets?.[0]?.id;
+  return manifest?.targetById?.get?.(id) || manifest?.targets?.find?.((t) => t.id === id) || null;
+};
+const ints = (xs) => [...new Set((xs || []).map(Number).filter((n) => Number.isInteger(n) && n >= -4))].sort((a, b) => a - b);
+
 /**
- * Available non-negative weekly horizons for `targetId` from manifest metadata (fallback `[0, 1, 2, 3]`).
+ * The horizons `targetId`'s forecasts contain: the manifest's `data_horizons` (read from the models'
+ * own tables), else the hub's declared task horizons, else `[0, 1, 2, 3]`. Non-negative ones only when
+ * there are any.
  * @param {object} manifest
  * @param {string} [targetId]
  * @returns {number[]}
  */
 export function targetHorizons(manifest, targetId) {
-  const id = targetId || manifest?.default_target || manifest?.targets?.[0]?.id;
-  const hMeta = manifest?.targetById?.get?.(id)?.horizons || manifest?.targets?.find?.((t) => t.id === id)?.horizons;
-  if (!hMeta) return HORIZONS;
-  const all = [...new Set(
-    [...(hMeta.required || []), ...(hMeta.optional || [])]
-      .map(Number)
-      .filter((n) => Number.isInteger(n) && n >= -4),
-  )].sort((a, b) => a - b);
+  const t = tMetaOf(manifest, targetId);
+  const data = ints(t?.data_horizons);
+  const hMeta = t?.horizons;
+  const all = data.length ? data : ints([...(hMeta?.required || []), ...(hMeta?.optional || [])]);
   if (!all.length) return HORIZONS;
   const nonNeg = all.filter((n) => n >= 0);
   return nonNeg.length ? nonNeg : all;
 }
 
 function hasManifestHorizons(manifest, targetId) {
-  const id = targetId || manifest?.default_target || manifest?.targets?.[0]?.id;
-  const hMeta = manifest?.targetById?.get?.(id)?.horizons || manifest?.targets?.find?.((t) => t.id === id)?.horizons;
-  if (!hMeta) return false;
-  return [...(hMeta.required || []), ...(hMeta.optional || [])]
-    .some((x) => { const n = Number(x); return Number.isInteger(n) && n >= -4; });
+  const t = tMetaOf(manifest, targetId);
+  if (!t) return false;
+  return ints(t.data_horizons).length > 0 || ints([...(t.horizons?.required || []), ...(t.horizons?.optional || [])]).length > 0;
+}
+
+/** A model whose newest season reaches this many weeks ahead forecasts the whole season. */
+export const SEASON_LONG_MIN = 8;
+
+/**
+ * The horizons a model has forecast for a target (the manifest's per-model `horizons`; `latest`: its
+ * newest season's only). Empty when unknown.
+ * @param {object} manifest
+ * @param {string} id
+ * @param {string} targetId
+ * @param {{ latest?: boolean }} [o]
+ * @returns {number[]}
+ */
+export function modelHorizons(manifest, id, targetId, { latest = false } = {}) {
+  const m = manifest?.modelById?.get?.(id) || manifest?.models?.find?.((x) => x.id === id);
+  return ints((latest ? m?.horizons_latest : m?.horizons)?.[targetId]);
+}
+
+/** Whether a model forecasts the whole season (weekly targets only), from its newest season's horizons. */
+export function isSeasonLong(manifest, id, targetId) {
+  if (tMetaOf(manifest, targetId)?.time_unit === "month") return false;
+  const hs = modelHorizons(manifest, id, targetId, { latest: true });
+  return hs.length > 0 && hs[hs.length - 1] >= SEASON_LONG_MIN;
+}
+
+/**
+ * Short- and long-term horizon bands for a target whose hub mixes season-long and short-range models
+ * (MetroCast): short is what the short-range models forecast (0–4 wk), long everything past it. Null
+ * when the models don't mix, or either band would be empty in `avail`.
+ * @param {object} manifest
+ * @param {string} targetId
+ * @param {number[]} avail the horizons on offer
+ * @returns {{ shortMax: number, short: number[], long: number[] } | null}
+ */
+export function horizonBands(manifest, targetId, avail) {
+  let shortMax = -Infinity, anyLong = false;
+  for (const m of manifest?.models || []) {
+    const hs = modelHorizons(manifest, m.id, targetId, { latest: true });
+    if (!hs.length) continue;
+    if (isSeasonLong(manifest, m.id, targetId)) anyLong = true;
+    else shortMax = Math.max(shortMax, hs[hs.length - 1]);
+  }
+  if (!anyLong || !Number.isFinite(shortMax)) return null;
+  const short = (avail || []).filter((h) => h <= shortMax), long = (avail || []).filter((h) => h > shortMax);
+  return short.length && long.length ? { shortMax, short, long } : null;
 }
 
 /**
@@ -86,9 +135,10 @@ const iso = (ms) => new Date(ms).toISOString().slice(0, 10);
  * @param {{ scope?: object, date?: string, location?: string }} state
  * @param {{ seasonOf(iso: string): string | null, baseline?: string, seasons?: { id: string }[] }} manifest
  * @returns {{ seasons: string[], following: boolean, weeks: [number, number] | null, from: string | null,
- *   to: string | null, phase: string | null, horizons: number[] | null, place: string, location: string,
+ *   to: string | null, phase: string | null, round: string | null, horizons: number[] | null, place: string, location: string,
  *   fair: boolean, baseline: string, rank: string, scale: string }}
- *   seasons newest first; horizons null when all four; `location` is what /api/metrics takes
+ *   seasons newest first; round: the one forecast round scored (the chart's date, "Selected date"), else
+ *   null; horizons null when all; `location` is what /api/metrics takes
  *   ("states", "US" or a location id); from / to are the window's dates in the newest scoped season
  *   (null for an open end).
  */
@@ -96,9 +146,11 @@ export function scopeOf(state, manifest, availableHorizons = null) {
   const sc = { ...DEFAULT_SCOPE, ...(state.scope || {}) };
   const known = new Set((manifest.seasons || []).map((s) => s.id));
   const pinned = Array.isArray(sc.seasons) ? sc.seasons.filter((s) => !known.size || known.has(s)) : [];
-  const following = !pinned.length;
   const chartSeason = manifest.seasonOf(state.date);
-  const seasons = (following ? (chartSeason ? [chartSeason] : []) : [...new Set(pinned)]).sort().reverse();
+  // "Selected date": the chart's round alone, so its season alone
+  const round = sc.round === "chart" && state.date && chartSeason ? state.date : null;
+  const following = !pinned.length || !!round;
+  const seasons = (round ? [chartSeason] : following ? (chartSeason ? [chartSeason] : []) : [...new Set(pinned)]).sort().reverse();
   const weeks = Array.isArray(sc.weeks) && sc.weeks.length === 2 && !(sc.weeks[0] <= 1 && sc.weeks[1] >= 53)
     ? [Math.max(1, Math.min(sc.weeks[0], sc.weeks[1])), Math.min(53, Math.max(sc.weeks[0], sc.weeks[1]))] : null;
   const y = startYearOf(seasons[0]);
@@ -125,6 +177,7 @@ export function scopeOf(state, manifest, availableHorizons = null) {
     from: weeks && Number.isFinite(y) ? iso(seasonWeekEnd(y, weeks[0])) : null,
     to: weeks && Number.isFinite(y) ? iso(seasonWeekEnd(y, weeks[1])) : null,
     phase: PHASES.includes(sc.phase) ? sc.phase : null,
+    round,
     horizons: hs.length && (hasExplicitH ? hs.length < availH.length : !sameAsAvail) ? hs : null,
     place, location,
     fair: !!sc.fair,

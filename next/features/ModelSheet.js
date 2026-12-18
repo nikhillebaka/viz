@@ -14,7 +14,7 @@ import { icon, slideText, toast } from "../ui/controls.js";
 import { seriesColor } from "../chart/layout.js";
 import { isCharted, slotOf, chart as chartModel, unchart, select, deselect, setBaseline } from "./selection.js";
 import { invalidatePickerCatalog } from "./ModelPicker.js";
-import { fmtDay, horizonUnit } from "../lib/format.js";
+import { horizonUnit } from "../lib/format.js";
 import { parseIso } from "../lib/scale.js";
 import { forgetDetails } from "../sections/scores/data.js";
 
@@ -31,6 +31,9 @@ const fetchSheetMetrics = (q) => {
   return sheetMetricsCache.get(url);
 };
 const DASH = "–";
+const YEAR_DAY = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+/** "Dec 20, 2025" from an ISO date */
+const fmtYearDay = (iso) => { const ms = parseIso(iso); return Number.isFinite(ms) ? YEAR_DAY.format(ms) : DASH; };
 const setHash = (id) => history.replaceState(history.state, "", `${location.pathname}${location.search}${id ? `#model/${encodeURIComponent(id)}` : ""}`);
 /** the model a #model/<id> hash names, or null */
 export const modelHash = () => (/^#model\//.test(location.hash) ? decodeURIComponent(location.hash.slice(7)) : null);
@@ -133,8 +136,8 @@ function build(body, ctx) {
       ]);
       const label = (x) => manifest.label(x, [...st.sel.selected, sc.baseline, id]);
       const team = (x) => { const m = manifest.modelById.get(x); return m && m.team && m.team !== label(x) ? m.team : ""; };
-      const allIds = [...new Set([...selIds, ...(resp?.rankings || []).map((x) => x.model_id)])];
-      const rows = rowsFrom(resp, { ids: allIds, baseline: sc.baseline, full, wins: null, pending: false, scale: sc.scale, label, team });
+      // the leaderboard's rows (the selected models, the baseline, and this one), so the rank matches it
+      const rows = rowsFrom(resp, { ids: selIds, baseline: sc.baseline, full, wins: null, pending: false, scale: sc.scale, label, team });
       const sortKey = st.scores?.sort || (resp?.is_categorical ? (resp?.ordinal === false ? "logScore" : "rps") : "rel");
       const { ranked, unranked, ranks } = sortRows(rows, sortKey, !!st.scores?.rev);
       fallbackOrder = [...ranked, ...unranked].map((r) => r.id);
@@ -148,8 +151,11 @@ function build(body, ctx) {
       ].filter(Boolean).join(" · ");
       const locLabel = sc.place === "current" ? `${manifest.locationById.get(st.location)?.name || st.location} (chart place)` : sc.place === "US" ? "US" : "All locations";
       const dText = datesLabel(sc, (x) => manifest.seasonById.get(x)?.label || x, allSeasons.length);
-      const datesTxt = (!sc.weeks && !sc.phase && sc.seasons.length === 1) ? `${dText} (full season)` : dText;
-      const hText = horizonsLabel(sc.horizons, availH, horizonUnit(manifest.targetById.get(st.target)));
+      const datesTxt = (!sc.weeks && !sc.phase && !sc.round && sc.seasons.length === 1) ? `${dText} (full season)` : dText;
+      // the horizons actually scored in this scope (as the Scores section's line), not every one forecast
+      const scoredH = [...new Set((full || resp)?.rankings?.filter((x) => x.has_data_in_scope)
+        .flatMap((x) => Object.keys(x.by_horizon || {}).map(Number)).filter((n) => Number.isInteger(n) && n >= 0) || [])].sort((a, b) => a - b);
+      const hText = horizonsLabel(sc.horizons, scoredH.length ? scoredH : availH, horizonUnit(manifest.targetById.get(st.target)));
       const effBase = resp?.baseline_model || sc.baseline;
       const baseText = effBase ? `vs ${manifest.label(effBase, [effBase])}` : null;
       const sText = `Scores scope · ${[metricParts, locLabel, datesTxt, hText, baseText].filter(Boolean).join(" · ")}`;
@@ -385,7 +391,7 @@ function build(body, ctx) {
         ["Licence", md.license],
         ["Data inputs", md.data_inputs],
         ["Seasons", (d.active_seasons || m.seasons || []).map((x) => manifest.seasonById.get(x)?.label || x).join(", ")],
-        ["Forecasting", d.first_date && d.last_date ? `${fmtDay(parseIso(d.first_date))} – ${fmtDay(parseIso(d.last_date))}` : null],
+        ["Forecasting", d.first_date && d.last_date ? `${fmtYearDay(d.first_date)} – ${fmtYearDay(d.last_date)}` : null],
         ["Targets", (() => {
           const wt = specs.targets?.length ? specs.targets : (m.targets?.length ? m.targets : []);
           const pt = specs.peak_targets?.length ? specs.peak_targets : (m.peak_targets?.length ? m.peak_targets : []);
@@ -402,11 +408,11 @@ function build(body, ctx) {
       people.length ? block(`People · ${people.length}`, h("ul", { class: "ms-people" }, people.map((p) => h("li", null, p)))) : null,
       block("Data", dl([
         ["Forecasts", d.forecasts_count != null ? `${d.forecasts_count.toLocaleString()} rounds` : null],
-        ["Horizons", specs.horizons?.length ? specs.horizons.map((x) => `${x} wk`).join(", ") : null],
-        ["Places", specs.locations_count != null ? String(specs.locations_count) : null],
+        ["Horizons", horizonsText(specs)],
+        ["Places", specs.locations_count ? String(specs.locations_count) : null],
         ["Files", specs.total_files != null ? `${specs.total_files.toLocaleString()} · ${specs.total_disk_human || ""}`.replace(/ · $/, "") : null],
-        ["Rows", specs.total_predictions_est != null ? `~${specs.total_predictions_est.toLocaleString()}` : null],
-        ["Peaks", specs.peak_rounds ? `${specs.peak_rounds} rounds${specs.peak_latest ? ` · latest ${fmtDay(parseIso(specs.peak_latest))}` : ""}` : specs.peak_targets ? "Not submitted" : null],
+        ["Rows", specs.total_predictions != null ? specs.total_predictions.toLocaleString() : specs.total_predictions_est ? `~${specs.total_predictions_est.toLocaleString()}` : null],
+        ["Peaks", specs.peak_rounds ? `${specs.peak_rounds} rounds${specs.peak_latest ? ` · latest ${fmtYearDay(specs.peak_latest)}` : ""}` : specs.peak_targets ? "Not submitted" : null],
         ["Path", d.source === "repo" ? `model-output/${id}/` : d.source === "local" ? `local-output/${id}/` : null],
         ["Hub", hubInfo ? hubInfo.label : null],
       ])),
@@ -415,6 +421,24 @@ function build(body, ctx) {
       metaInput,
     ].filter(Boolean);
     about.replaceChildren(...out);
+  }
+
+  /* The horizons the model has forecast, read from its data: per target, and per season when they
+   * differ ("Flu ED %: 1–34 wk in 2026–27, 0–4 wk in 2025–26"). Runs collapse ("0–4, 6 wk"). */
+  function horizonsText(specs) {
+    const byT = specs.horizons_by_season || {};
+    const sLabel = (x) => manifest.seasonById.get(x)?.label || x;
+    const tLabel = (t) => manifest.targetById.get(t)?.short || t;
+    const unit = (t) => horizonUnit(manifest.targetById.get(t));
+    const parts = Object.entries(byT).map(([t, bySeason]) => {
+      const seasons = Object.keys(bySeason).sort().reverse();
+      const texts = seasons.map((x) => runs(bySeason[x], unit(t)));
+      const body = new Set(texts).size <= 1 ? texts[0] || runs(specs.horizons_by_target?.[t] || [], unit(t))
+        : seasons.map((x, i) => `${texts[i]} in ${sLabel(x)}`).join(", ");
+      return Object.keys(byT).length > 1 ? `${tLabel(t)}: ${body}` : body;
+    }).filter(Boolean);
+    if (parts.length) return parts.join(" · ");
+    return specs.horizons?.length ? runs(specs.horizons, "wk") : null;
   }
 
   // an ensemble: its members (each opens its own sheet) and method
@@ -447,4 +471,15 @@ export function installModelLinks(ctx) {
     e.preventDefault(); e.stopPropagation();
     openModel(t.dataset.modelSheet, activeLinkCtx);
   }, true);
+}
+
+/** Horizons as runs: [0,1,2,3,4,6] → "0–4, 6 wk"; [] → "". */
+export function runs(hs, unit = "wk") {
+  const xs = [...new Set(hs || [])].map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+  if (!xs.length) return "";
+  const out = [];
+  let a = xs[0], b = xs[0];
+  for (const x of xs.slice(1)) { if (x === b + 1) { b = x; continue; } out.push(a === b ? `${a}` : `${a}–${b}`); a = b = x; }
+  out.push(a === b ? `${a}` : `${a}–${b}`);
+  return `${out.join(", ")} ${unit}`;
 }

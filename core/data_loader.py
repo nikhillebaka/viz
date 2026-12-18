@@ -4,6 +4,8 @@ Supports both production 'model-output/' and local test 'local-output/'.
 Pure-Polars implementation with zero stale in-memory dictionary caching.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, date, timedelta
 import functools
 import json
@@ -39,6 +41,29 @@ from viz.core.synthetic_ensemble import (
 )
 from viz.core.truth import is_flu_hosp_target, reconcile_weekly_series
 from viz.core.yaml_lite import validate_metadata_yaml_text
+
+# Inside `consistent_models_view()`, each loader samples its model folders once: see `_models_dir_state`.
+_MODELS_VIEW: ContextVar[Optional[Dict[Tuple[int, int], Tuple[Tuple[Any, ...], float]]]] = ContextVar(
+    "viz_models_view", default=None
+)
+
+
+@contextmanager
+def consistent_models_view():
+    """
+    Sample each loader's model folders once for the duration of the block (one payload build, such as the
+    manifest), instead of re-probing every model folder on each of the dozens of `scan_models` calls it makes.
+    Every syscall is a GIL handoff, which costs milliseconds while a background build holds the GIL. Nested
+    blocks share the outer view; outside any block nothing changes.
+    """
+    if _MODELS_VIEW.get() is not None:
+        yield
+        return
+    token = _MODELS_VIEW.set({})
+    try:
+        yield
+    finally:
+        _MODELS_VIEW.reset(token)
 
 logger = logging.getLogger("viz.data_loader")
 
@@ -113,7 +138,7 @@ _is_flu_hosp_target = is_flu_hosp_target
 
 _COMPACT_HEATMAP_META_KEYS = frozenset({
     "median", "rate", "count", "trend", "q025", "q975", "wis", "error", "truth",
-    "target_end_date", "wis_rate", "mae", "cov95", "sharpness", "task_count",
+    "target_end_date", "wis_rate", "mae", "cov95", "sharpness", "task_count", "wis_log",
 })
 
 
@@ -164,6 +189,7 @@ def _agg_heatmap_group(
         pl.col("mae").mean().alias("mae") if "mae" in tdf.columns else pl.lit(None, dtype=pl.Float64).alias("mae"),
         pl.col("cov95").mean().alias("cov95") if "cov95" in tdf.columns else pl.lit(None, dtype=pl.Float64).alias("cov95"),
         pl.col("sharpness").mean().alias("sharpness") if "sharpness" in tdf.columns else pl.lit(None, dtype=pl.Float64).alias("sharpness"),
+        pl.col("wis_log").mean().alias("wis_log") if "wis_log" in tdf.columns else pl.lit(None, dtype=pl.Float64).alias("wis_log"),
         pl.len().alias("task_count"),
     ])
     out: Dict[Any, Dict[str, Any]] = {}
@@ -177,12 +203,15 @@ def _agg_heatmap_group(
         m = row.get("mae")
         c95 = row.get("cov95")
         sh = row.get("sharpness")
+        wl = row.get("wis_log")
         out[k] = {
             "wis": round(float(w), wis_digits) if w is not None and not np.isnan(w) else None,
             "wis_rate": round(float(wr), 2) if wr is not None and not np.isnan(wr) else None,
             "mae": round(float(m), 2) if m is not None and not np.isnan(m) else None,
             "cov95": round(float(c95) * 100, 1) if c95 is not None and not np.isnan(c95) else None,
             "sharpness": round(float(sh), 1) if sh is not None and not np.isnan(sh) else None,
+            # WIS on the log scale (log(x + 1)); none for targets without a log score
+            "wis_log": round(float(wl), 4) if wl is not None and not np.isnan(wl) else None,
             "task_count": int(row.get("task_count", 0)),
         }
     return out
@@ -257,6 +286,8 @@ class SandboxDataLoader:
         self._tasks_mtime: float = -1.0
         self._hub_seasons_sig: Optional[Tuple[Any, ...]] = None
         self._model_details_cache: Dict[str, Dict[str, Any]] = {}
+        # model id -> ((table path, mtime_ns, size), model_data_profile())
+        self._model_profile_cache: Dict[str, Tuple[Tuple[str, int, int], Dict[str, Any]]] = {}
         # raw_id -> (metadata path, (mtime_ns, size), parsed dict or None when the file is oversized)
         self._model_metadata_cache: Dict[str, Tuple[Path, Tuple[int, int], Optional[Dict[str, Any]]]] = {}
         self._models_cache: Optional[Dict[str, Dict[str, Any]]] = None
@@ -428,7 +459,18 @@ class SandboxDataLoader:
         cheap directory-level probe (root + model-folder mtimes, no per-file stats) is unchanged, so
         added/removed/renamed models and files show up immediately while in-place edits of existing
         files are picked up once the TTL lapses. `invalidate_inventory()` drops the memo immediately.
+        Inside `consistent_models_view()` the first answer is reused for the rest of the block.
         """
+        view = _MODELS_VIEW.get()
+        if view is None or fresh:
+            return self._models_dir_state_now(fresh=fresh)
+        key = (id(self), self._models_gen)
+        hit = view.get(key)
+        if hit is None:
+            hit = view[key] = self._models_dir_state_now()
+        return hit
+
+    def _models_dir_state_now(self, *, fresh: bool = False) -> Tuple[Tuple[Any, ...], float]:
         cached = self._models_dir_state_cache
         now = time.monotonic()
         if not fresh and cached is not None and now - cached[0] < self._MODELS_DIR_SIG_TTL_S:
@@ -437,8 +479,14 @@ class SandboxDataLoader:
         gen = self._models_gen
         probe, sig, mtime = self._walk_models_dirs()
         if gen == self._models_gen:
-            # Stamped with the pre-walk time so a change during the walk is re-checked within the TTL
-            self._models_dir_state_cache = (now, probe, sig, mtime)
+            # Stamped from the END of the walk, and kept at least twice as long as the walk took. Idle, a walk
+            # takes milliseconds and this is just the TTL. While a background build or feed refresh holds the
+            # GIL, each of the thousands of per-file stats waits up to a switch interval, so one walk can take
+            # longer than the TTL: stamped from its start, the memo was stale on arrival and every later
+            # scan_models call (dozens per manifest) walked every file again, which stalled requests for minutes.
+            end = time.monotonic()
+            hold = max(self._MODELS_DIR_SIG_TTL_S, 2.0 * (end - now))
+            self._models_dir_state_cache = (end + hold - self._MODELS_DIR_SIG_TTL_S, probe, sig, mtime)
         return sig, mtime
 
     def _models_dir_header(self) -> Tuple[Any, ...]:
@@ -2499,10 +2547,14 @@ class SandboxDataLoader:
         dates: Optional[List[str]] = None,
         fair: Union[bool, str] = False,
         compact: bool = False,
+        weeks: Optional[str] = None,
+        phase: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         horizons / dates (optional, default off so existing callers are unchanged): score only these
         horizons, and only these reference dates within the season scope (the next/ evaluation window).
+        weeks / phase (optional): in the model-comparison (score) views, keep only forecasts whose target
+        week falls in the season-week range "a-b" / the truth phase, exactly as the leaderboard does.
         fair (optional, default False): restrict model comparison modes to shared tasks across all requested models.
 
         Extract multi-dimensional matrix cross-sections for heatmap visualization:
@@ -3163,6 +3215,21 @@ class SandboxDataLoader:
                     for mid, tdf_m in zip(fallback_mids, ordered_map(_score_hm_fallback, fallback_mids)):
                         if tdf_m is not None:
                             model_task_dfs[mid] = tdf_m
+
+            # The evaluation window, on each forecast's target week (the leaderboard's WindowFilter)
+            if weeks or phase:
+                from viz.core.evaluation import WindowFilter, parse_phase, parse_week_range
+
+                wr, ph = parse_week_range(weeks), parse_phase(phase)
+                if wr or ph:
+                    pairs = None
+                    if ph:
+                        pairs = self.get_truth_phases(target).filter(pl.col("phase") == ph).select(["location", "target_end_date"])
+                    wf = WindowFilter(wr, ph, pairs, getattr(self, "PEAK_FRACTION", None), calendar=self.get_calendar())
+                    for mid in list(model_task_dfs):
+                        tdf_w = model_task_dfs[mid]
+                        if tdf_w is not None and not tdf_w.is_empty():
+                            model_task_dfs[mid] = wf.apply(tdf_w)
 
             # Same rule as the leaderboard (EvaluationEngine): negative (hindcast) horizons are excluded by
             # default when the target declares a non-negative horizon or any model scored one
@@ -4236,6 +4303,86 @@ class SandboxDataLoader:
 
         return parse_yaml_mapping(text)
 
+    def model_data_profile(self, model_id: str) -> Optional[Dict[str, Any]]:
+        """
+        What a model's weekly forecasts actually contain, read from its cached Parquet table (not the
+        hub's task config): per target the horizons, places and rows, the horizons in each season, and
+        the places in each round. Cached per table file (path, mtime, size). None when the model has no
+        table (synthetic ensembles, peak-only models) or it can't be read.
+
+        Returns { "targets": { target: { "horizons": [int], "locations": int, "rows": int,
+          "by_season": { season: [int] } } }, "horizons": [int] (every target), "locations": int,
+          "rows": int, "locations_by_date": { reference_date: int } }.
+        """
+        models = self.scan_models()
+        info = models.get(model_id)
+        if info is None or info.get("is_synthetic"):
+            return None
+        raw_id, is_local = self._resolve_model_id_and_local(model_id)
+        try:
+            path = self.cache_mgr.get_model_parquet(raw_id, is_local=is_local)
+            if path is None or not path.exists():
+                return None
+            st = path.stat()
+        except Exception:
+            return None
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        cache = self._model_profile_cache
+        hit = cache.get(model_id)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        try:
+            lf = pl.scan_parquet(path)
+            names = lf.collect_schema().names()
+            if not {"target", "reference_date", "location"}.issubset(names):
+                return None
+            has_h = "horizon" in names
+            cols = [
+                pl.col("target").cast(pl.String),
+                pl.col("reference_date").cast(pl.String).str.slice(0, 10),
+                pl.col("location").cast(pl.String),
+                (pl.col("horizon").cast(pl.Int64, strict=False) if has_h else pl.lit(None, dtype=pl.Int64)).alias("horizon"),
+            ]
+            if "output_type" in names:
+                lf = lf.filter(pl.col("output_type") != "pmf")
+            tasks = lf.select(cols).group_by(["target", "reference_date", "location", "horizon"]).agg(pl.len().alias("n")).collect()
+        except Exception as exc:
+            logger.debug("model_data_profile(%s) failed: %s", model_id, exc)
+            return None
+
+        cal = self.get_calendar()
+        season_of = {d: cal.season_for_date(d) for d in tasks.get_column("reference_date").unique().to_list() if d}
+        targets: Dict[str, Dict[str, Any]] = {}
+        for (t,), g in tasks.group_by(["target"], maintain_order=True):
+            if t is None:
+                continue
+            hs = sorted(int(h) for h in g.get_column("horizon").drop_nulls().unique().to_list())
+            by_season: Dict[str, Set[int]] = {}
+            for (d, h) in g.select(["reference_date", "horizon"]).drop_nulls().unique().iter_rows():
+                s = season_of.get(d)
+                if s:
+                    by_season.setdefault(s, set()).add(int(h))
+            targets[str(t)] = {
+                "horizons": hs,
+                "locations": int(g.get_column("location").n_unique()),
+                "rows": int(g.get_column("n").sum()),
+                "by_season": {s: sorted(v) for s, v in sorted(by_season.items())},
+            }
+        locs_by_date = {
+            str(d): int(n)
+            for d, n in tasks.group_by("reference_date").agg(pl.col("location").n_unique().alias("n")).sort("reference_date").iter_rows()
+            if d
+        }
+        profile = {
+            "targets": dict(sorted(targets.items())),
+            "horizons": sorted({h for t in targets.values() for h in t["horizons"]}),
+            "locations": int(tasks.get_column("location").n_unique()) if not tasks.is_empty() else 0,
+            "rows": int(tasks.get_column("n").sum()) if not tasks.is_empty() else 0,
+            "locations_by_date": locs_by_date,
+        }
+        cache[model_id] = (key, profile)
+        return profile
+
     def get_model_details(self, model_id: str) -> Optional[Dict[str, Any]]:
         """Construct comprehensive dossier for a model including schema, schedule, specs, and team info."""
         models = self.scan_models()
@@ -4326,20 +4473,37 @@ class SandboxDataLoader:
             total_disk_human = f"{total_disk_bytes} B"
 
         locs = self.get_locations()
-        loc_count = len(locs) if locs else 53
         raw_targets = m_info.get("targets")
         is_peak_only = not raw_targets and bool(m_info.get("peak_targets"))
+        # What the forecasts contain, read from the model's own table. The hub's task config says what a
+        # model may submit, not what it did, so it is only the fallback (synthetic ensembles).
+        profile = None if is_peak_only else self.model_data_profile(model_id)
         if is_peak_only:
             m_targets = []
             horizons = []
+            horizons_by_target: Dict[str, List[int]] = {}
+            loc_count = 0
+            rows_count: Optional[int] = 0
+        elif profile is not None:
+            m_targets = raw_targets or list(profile["targets"]) or [self.config.get_default_target()]
+            horizons = list(profile["horizons"])
+            horizons_by_target = {t: list(v["horizons"]) for t, v in profile["targets"].items()}
+            loc_count = int(profile["locations"])
+            rows_count = int(profile["rows"])
         else:
             m_targets = raw_targets or [self.config.get_default_target()]
             t_meta = self.config.get_target_metadata(m_targets[0])
             h_meta = t_meta.get("horizons") or {}
             horizons = sorted(set((h_meta.get("required") or []) + (h_meta.get("optional") or []))) or [0, 1, 2, 3]
+            horizons_by_target = {}
+            loc_count = len(locs) if locs else 0
+            rows_count = None
 
         specs = {
             "horizons": horizons,
+            "horizons_by_target": horizons_by_target,
+            "horizons_from_data": profile is not None,
+            "horizons_by_season": {t: dict(v["by_season"]) for t, v in (profile or {}).get("targets", {}).items()},
             "targets": m_targets,
             "output_types": m_info.get("output_types") or ["quantile"],
             "has_samples": bool(m_info.get("has_samples", False)),
@@ -4348,7 +4512,9 @@ class SandboxDataLoader:
             "total_files": total_files if total_files > 0 else len(dates),
             "total_disk_bytes": total_disk_bytes,
             "total_disk_human": total_disk_human,
-            "total_predictions_est": 0 if is_peak_only else len(dates) * loc_count * len(horizons) * 23,
+            # rows of the model's table (one per task × output id); None when unknown
+            "total_predictions": rows_count,
+            "total_predictions_est": rows_count if rows_count is not None else len(dates) * loc_count * len(horizons) * 23,
         }
         # Season peak forecasts submitted alongside the weekly targets (kept in a separate table)
         if not m_info.get("is_synthetic"):
@@ -4392,6 +4558,7 @@ class SandboxDataLoader:
                 hub_dates = [d for d in dates if cal.season_for_date(d) == s]
             sub_dates = [d for d in hub_dates if d in dates_set]
 
+            locs_by_date = (profile or {}).get("locations_by_date") or {}
             tiles = []
             for d in hub_dates:
                 try:
@@ -4401,15 +4568,18 @@ class SandboxDataLoader:
                 except Exception:
                     mo, dy = "W", d[-2:]
                 is_sub = d in dates_set
+                # places this round vs the places the model forecasts at all (unknown without a table)
+                n_here = locs_by_date.get(d)
                 tiles.append({
                     "date": d,
                     "month": mo,
                     "day": dy,
                     "submitted": is_sub,
                     "loc_info": {
-                        "is_full_coverage": True,
-                        "locations_count": loc_count,
+                        "is_full_coverage": n_here is None or n_here >= loc_count,
+                        "locations_count": n_here if n_here is not None else loc_count,
                         "total_locations": loc_count,
+                        "missing_count": max(0, loc_count - n_here) if n_here is not None else 0,
                         "missing_locations": [],
                     } if is_sub else None,
                 })

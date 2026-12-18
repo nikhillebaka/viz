@@ -34,7 +34,7 @@ export function metricsRequest(scope, { target, selected, allSeasons, availableH
   const p = new URLSearchParams();
   p.set("target", target);
   p.set("location", scope.location);
-  p.set("date", "all");
+  p.set("date", scope.round || "all");
   const hs = applyScopeFilters(p, scope, { allSeasons, availableHorizons });
   // relative WIS among every model in scope, so adding a model never moves anyone else's number;
   // shared-only (common tasks) is defined among the selected models, so it scores just those
@@ -61,6 +61,7 @@ export function modelLocationsQuery(id, scope, { target, selected = [], allSeaso
   const p = new URLSearchParams();
   p.set("model", id);
   p.set("target", target);
+  if (scope.round) p.set("date", scope.round);
   const hs = applyScopeFilters(p, scope, { allSeasons, availableHorizons });
   const effBase = baseline || scope.baseline;
   const picked = [...new Set([...selected, effBase, id].filter(Boolean))].sort();
@@ -69,6 +70,104 @@ export function modelLocationsQuery(id, scope, { target, selected = [], allSeaso
   if (effBase) p.set("baseline", effBase);
   if (hs) p.set("horizons", hs.join(","));
   return p.toString();
+}
+
+/**
+ * Query string for `/api/next/group-scores` in a scope: every place (`group` "location", for place wins)
+ * or each forecast round in the scope's places (`group` "reference_date", for rank over time).
+ * @param {"location" | "reference_date"} group
+ * @param {ReturnType<import("../scope.js").scopeOf>} scope
+ * @param {{ target: string, models: "all" | string[], allSeasons?: string[], availableHorizons?: number[] }} o
+ * @returns {string}
+ */
+export function groupScoresQuery(group, scope, { target, models, allSeasons = [], availableHorizons = HORIZONS }) {
+  const p = new URLSearchParams();
+  p.set("group", group);
+  p.set("target", target);
+  p.set("location", group === "location" ? "all" : scope.location);
+  p.set("date", scope.round || "all");
+  const hs = applyScopeFilters(p, scope, { allSeasons, availableHorizons });
+  p.set("models", models === "all" ? "all" : [...new Set(models)].filter(Boolean).sort().join(","));
+  if (scope.baseline) p.set("baseline", scope.baseline);
+  if (hs) p.set("horizons", hs.join(","));
+  return p.toString();
+}
+
+/**
+ * Wins per group from a group-scores response: in each group (a place, a round) the model with the
+ * lowest pairwise Relative WIS (log, on the log scale) among `ids` wins it. Groups only one of them
+ * forecast don't count.
+ * @param {object | null} resp
+ * @param {string[]} ids the competing models
+ * @param {boolean} log
+ * @returns {Map<string, { won: number, competed: number, groups: string[] }>} groups: the ones it won
+ */
+export function groupWins(resp, ids, log) {
+  const out = new Map(ids.map((id) => [id, { won: 0, competed: 0, groups: [] }]));
+  if (!resp?.models) return out;
+  const key = log ? "rel_wis_log" : "rel_wis";
+  const groups = new Map();
+  for (const id of ids) {
+    for (const [g, e] of Object.entries(resp.models[id] || {})) {
+      const v = num(e?.[key]);
+      if (v == null || !(e?.n > 0)) continue;
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push([id, v]);
+    }
+  }
+  for (const [g, list] of groups) {
+    if (list.length < 2) continue;
+    const best = Math.min(...list.map(([, v]) => v));
+    for (const [id, v] of list) {
+      const o = out.get(id);
+      o.competed++;
+      if (v === best) { o.won++; o.groups.push(g); }
+    }
+  }
+  return out;
+}
+
+/**
+ * A model's rank over time from a per-round group-scores response: in each round, its rank in that
+ * round's own tournament (the models that forecast it), and its rank on the season so far (the server's
+ * `cumulative`: the leaderboard's tournament over the season's rounds up to that one, so the newest
+ * point is the leaderboard's rank). Like the leaderboard, scores come from the tournament over every
+ * model in it, and ranks count only `among` (the leaderboard's rows) when given.
+ * @param {object | null} resp
+ * @param {string} id
+ * @param {{ log?: boolean, among?: Iterable<string> | null }} [o]
+ * @returns {{ date: string, rank: number, of: number, cum: number | null, cumOf: number, rel: number }[]}
+ *   rounds it forecast, oldest first
+ */
+export function rankHistory(resp, id, { log = false, among = null } = {}) {
+  const key = log ? "rel_wis_log" : "rel_wis", ci = log ? 1 : 0;
+  const peers = among ? new Set([...among, id]) : null;
+  const counts = (mid) => !peers || peers.has(mid);
+  const byDate = new Map();
+  for (const [mid, groups] of Object.entries(resp?.models || {})) {
+    if (!counts(mid)) continue;
+    for (const [d, e] of Object.entries(groups || {})) {
+      const v = num(e?.[key]);
+      if (v == null || !(v > 0) || !(e?.n > 0)) continue;
+      if (!byDate.has(d)) byDate.set(d, new Map());
+      byDate.get(d).set(mid, v);
+    }
+  }
+  const rankIn = (vals, mine) => 1 + vals.filter((v) => v < mine).length;
+  const out = [];
+  for (const d of [...byDate.keys()].sort()) {
+    const day = byDate.get(d);
+    if (!day.has(id)) continue;
+    const mine = day.get(id);
+    const cums = Object.entries(resp?.cumulative?.[d] || {}).filter(([mid]) => counts(mid))
+      .map(([, x]) => num(x?.[ci])).filter((v) => v != null && v > 0);
+    const myCum = num(resp?.cumulative?.[d]?.[id]?.[ci]);
+    out.push({
+      date: d, rank: rankIn([...day.values()], mine), of: day.size, rel: mine,
+      cum: myCum != null && myCum > 0 ? rankIn(cums, myCum) : null, cumOf: cums.length,
+    });
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ rows */
@@ -91,9 +190,11 @@ const calOf = (cal) => LEVELS.map((l) => {
  *   (selected-only) response standing in for the full pool, so relative WIS is not shown yet
  * @returns {object[]} one row per id (and the baseline), in `ids` order, baseline last. A row: { id,
  *   label, team, baseline, active, pending, note, seasons, n, rounds: [available, total], q, rel, wis,
- *   mae, cov50, cov80, cov95, sharp, per100k, delta, wins, competed, comp: { spread, over, under },
- *   cal: (number|null)[] by LEVELS, byH: { [h]: { wis, rel, comp, cal, n } } }.
- *   byH's rel is the ratio of mean WIS to the baseline's at that horizon.
+ *   mae, cov50, cov80, cov95, sharp, per100k, bias, wins, competed, comp: { spread, over, under },
+ *   cal: (number|null)[] by LEVELS, byH: { [h]: { wis, rel, ref, comp, cal, n } } }.
+ *   byH's rel is the ratio of mean WIS to the baseline's at that horizon (ref "baseline"), or, where the
+ *   baseline has no forecasts, to the geometric mean of the scored models' (ref "pool"). comp is on the
+ *   scale asked for (the log-scale decomposition when scale is "log").
  */
 export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp, pending = false, label, team = () => "" }) {
   const byId = new Map((resp?.rankings || []).map((r) => [r.model_id, r]));
@@ -116,8 +217,18 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
     }
   }
   const hs = [...hSet].sort((a, b) => a - b);
-  const baseH = {};
-  for (const h of hs) baseH[h] = num(base?.by_horizon?.[h]?.[hValKey]);
+  // the reference each horizon's ratio is over: the baseline's score there, or, where the baseline makes
+  // no forecasts (a 4-week baseline past 4 weeks, in a hub with season-long models), the geometric mean
+  // of every scored model's there ("pool"), so those horizons still read as better or worse than the field
+  const baseH = {}, refKind = {};
+  for (const h of hs) {
+    const b = num(base?.by_horizon?.[h]?.[hValKey]);
+    if (b) { baseH[h] = b; refKind[h] = "baseline"; continue; }
+    const vals = [...allH.values()].map((e) => num(e?.by_horizon?.[h]?.[hValKey])).filter((v) => v > 0);
+    baseH[h] = vals.length >= 2 ? Math.exp(vals.reduce((a, v) => a + Math.log(v), 0) / vals.length) : null;
+    refKind[h] = baseH[h] ? "pool" : null;
+  }
+  const cKey = (k) => (log ? `${k}_log` : k);
 
   const want = [...ids.filter((id) => id !== baseline), baseline].filter((id, i, a) => id && a.indexOf(id) === i);
   return want.map((id) => {
@@ -139,8 +250,9 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
         brier: num(b.brier),
         hitMode: num(b.hit_mode),
         n: num(b.count) || 0,
-        rel: isEffBase ? ((num(b.count) || 0) > 0 && w != null ? 1 : null) : (w != null && baseH[h] ? w / baseH[h] : null),
-        comp: { spread: num(b.sharpness_component), over: num(b.overprediction_penalty), under: num(b.underprediction_penalty) },
+        rel: isEffBase && refKind[h] === "baseline" ? ((num(b.count) || 0) > 0 && w != null ? 1 : null) : (w != null && baseH[h] ? w / baseH[h] : null),
+        ref: refKind[h],
+        comp: { spread: num(b[cKey("sharpness_component")]), over: num(b[cKey("overprediction_penalty")]), under: num(b[cKey("underprediction_penalty")]) },
         cal: calOf(b.calibration),
       } : null;
     }
@@ -152,9 +264,9 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
       n: active ? r.count : 0,
       rounds: [r?.scope_rounds_available ?? 0, r?.scope_rounds_total ?? 0],
       q: r?.quantile_count ?? null, q23: r ? r.has_23_quantiles !== false : true,
-      rel: null, wis: null, mae: null, cov50: null, cov80: null, cov95: null, sharp: null, per100k: null,
+      rel: null, wis: null, mae: null, cov50: null, cov80: null, cov95: null, sharp: null, per100k: null, bias: null,
       rps: null, logScore: null, brier: null, hitMode: null,
-      delta: null, wins: null, competed: null, comp: { spread: null, over: null, under: null },
+      wins: null, competed: null, winsLoc: null, competedLoc: null, comp: { spread: null, over: null, under: null },
       cal: LEVELS.map(() => null), byH,
     };
     if (!active) return row;
@@ -168,13 +280,13 @@ export function rowsFrom(resp, { ids, baseline, scale, full = null, wins = resp,
       row.mae = num(r[log ? "mae_log" : "mae"]);
       row.cov50 = num(r.cov50); row.cov95 = num(r.cov95);
       row.sharp = num(r.sharpness); row.per100k = num(r.wis_per_100k);
-      row.comp = { spread: num(r.decomp_sharpness), over: num(r.decomp_overpred), under: num(r.decomp_underpred) };
+      row.comp = { spread: num(r[cKey("decomp_sharpness")]), over: num(r[cKey("decomp_overpred")]), under: num(r[cKey("decomp_underpred")]) };
+      row.bias = biasOf(row.comp);
       row.cal = calOf(r.calibration);
       row.cov80 = row.cal[LEVELS.indexOf(0.8)];
     }
     row.rel = pending ? null : num(r[!isCat && log ? "relative_wis_log" : "relative_wis"]);
     if (isBase && id === eff && !pending) row.rel = 1;
-    row.delta = num(r[!isCat && log ? "pct_diff_vs_baseline_log" : "pct_diff_vs_baseline"]);
     const w = winsById.get(id);
     row.wins = w ? num(w[!isCat && log ? "weeks_won_log" : "weeks_won"]) : null;
     row.competed = w ? num(w.weeks_competed) || null : null;
@@ -212,10 +324,11 @@ export const SORTS = Object.freeze({
   cov50: { get: (r) => (r.cov50 == null ? null : Math.abs(r.cov50 - 50)), asc: true, score: true },
   cov80: { get: (r) => (r.cov80 == null ? null : Math.abs(r.cov80 - 80)), asc: true, score: true },
   cov95: { get: (r) => (r.cov95 == null ? null : Math.abs(r.cov95 - 95)), asc: true, score: true },
-  delta: { get: (r) => r.delta, asc: true, score: true },
   per100k: { get: (r) => r.per100k, asc: true, score: true },
+  bias: { get: (r) => (r.bias == null ? null : Math.abs(r.bias)), asc: true, score: true },
   sharp: { get: (r) => r.sharp, asc: true, score: false },
   wins: { get: (r) => r.wins, asc: false, score: true },
+  winsLoc: { get: (r) => r.winsLoc, asc: false, score: true },
   n: { get: (r) => r.n, asc: false, score: false },
   name: { get: (r) => r.label.toLowerCase(), asc: true, score: false },
   h0: { get: (r) => r.byH[0]?.rel ?? null, asc: true, score: true },
@@ -382,6 +495,29 @@ export function relScaleFor(values) {
  * @param {number} target percent
  * @returns {number | null}
  */
+/**
+ * Bias as one number: WIS's overprediction against its underprediction, (over − under) / (over + under),
+ * from +1 (every miss too high) through 0 (balanced) to −1 (every miss too low).
+ * @param {{ over: number | null, under: number | null }} comp @returns {number | null}
+ */
+export function biasOf(comp) {
+  const o = comp?.over, u = comp?.under;
+  if (o == null || u == null || !(o + u > 0)) return null;
+  return (o - u) / (o + u);
+}
+/** The --score step for a bias: 5 balanced (within ±0.1), one step warmer per 0.2 further either way. */
+export function biasLevel(b) {
+  if (b == null) return null;
+  const a = Math.abs(b);
+  return a <= 0.1 ? 5 : 5 + Math.min(4, Math.ceil((a - 0.1) / 0.2));
+}
+/** A bias, signed: "+0.42", "−0.31", "0.00". */
+export function fmtBias(b) {
+  if (b == null || !Number.isFinite(b)) return DASH;
+  const t = Math.abs(b).toFixed(2);
+  return t === "0.00" ? t : `${b > 0 ? "+" : "−"}${t}`;
+}
+
 export function coverageLevel(cov, target) {
   if (cov == null) return null;
   const d = cov - target, k = Math.min(4, Math.round(Math.abs(d) / 5));
@@ -404,7 +540,6 @@ export function fmtScore(v) {
 export const fmtRel = (v) => (v == null || !Number.isFinite(v) ? DASH : v.toFixed(3));
 export const fmtPct = (v) => (v == null || !Number.isFinite(v) ? DASH : F0.format(v));
 export const fmtCount = (v) => (v == null || !Number.isFinite(v) ? DASH : F0.format(v));
-export const fmtDelta = (v) => (v == null || !Number.isFinite(v) ? DASH : `${v > 0 ? "+" : v < 0 ? "−" : ""}${F0.format(Math.abs(v))}%`);
 
 /* ------------------------------------------------------------------ the scope line's words */
 
@@ -420,13 +555,15 @@ export function weeksDates(seasonId, weeks) {
 export const PHASE_LABEL = Object.freeze({ pre: "Pre-peak", peak: "Peak", post: "Post-peak" });
 
 /**
- * The Dates fragment: "2025–26", "2025–26 · Nov 22 – Mar 7", "3 seasons · Peak", "All seasons".
+ * The Dates fragment: "2025–26", "2025–26 · Nov 22 – Mar 7", "3 seasons · Peak", "All seasons", or
+ * "Dec 12 round" (Selected date: the chart's round only).
  * @param {ReturnType<import("../scope.js").scopeOf>} scope
  * @param {(id: string) => string} seasonLabel
  * @param {number} seasonCount how many seasons exist
  */
 export function datesLabel(scope, seasonLabel, seasonCount) {
   const n = scope.seasons.length;
+  if (scope.round) return `${MON.format(Date.parse(`${scope.round}T00:00:00Z`))} round`;
   const parts = [n === 0 ? "No season" : n === 1 ? seasonLabel(scope.seasons[0]) : n === seasonCount ? "All seasons" : `${n} seasons`];
   if (scope.weeks) parts.push(weeksDates(scope.seasons[0], scope.weeks));
   if (scope.phase) parts.push(PHASE_LABEL[scope.phase]);
@@ -498,6 +635,7 @@ export function exportRows(resp, { order, ranks, scope, target, scopeLabel, sour
       pct_diff_vs_baseline: r2(r.pct_diff_vs_baseline, 1), wis_per_100k: r2(r.wis_per_100k, 2),
       baseline_model: resp?.baseline_model ?? scope.baseline, mae: r2(r.mae, 2),
       coverage_95_pct: r2(r.cov95, 1), coverage_50_pct: r2(r.cov50, 1), sharpness: r2(r.sharpness, 1),
+      bias: r2(biasOf({ over: num(r[log ? "decomp_overpred_log" : "decomp_overpred"]), under: num(r[log ? "decomp_underpred_log" : "decomp_underpred"]) }), 3),
       ...horizonCols,
       target, evaluation_location: scope.location, evaluation_scope: scopeLabel,
       seasons: scope.seasons.join(","), weeks: scope.weeks ? scope.weeks.join("-") : "", phase: scope.phase || "",

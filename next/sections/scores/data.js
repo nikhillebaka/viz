@@ -1,9 +1,10 @@
-/* The scores' data: /api/next/metrics, /api/next/model-locations, /api/model-details and /api/season-curves.
+/* The scores' data: /api/next/metrics, /api/next/model-locations, /api/next/group-scores, /api/model-details
+ * and /api/season-curves.
  * Responses are cached (FIFO); a metrics request supersedes the one in flight. */
 import { apiUrl, getActiveHub, hubFetch, registerCacheClear } from "../../lib/api.js";
 
 const LIMIT = 50;
-const caches = { metrics: new Map(), details: new Map(), curves: new Map(), places: new Map() };
+const caches = { metrics: new Map(), details: new Map(), curves: new Map(), places: new Map(), groups: new Map() };
 const rankingInflight = new Map();
 registerCacheClear(() => {
   Object.values(caches).forEach((m) => m.clear());
@@ -126,3 +127,11 @@ export function loadPlaces(query) {
   })).catch((e) => { caches.places.delete(key); throw e; });
   return remember(caches.places, key, pr);
 }
+
+/**
+ * Every model's pairwise Relative WIS per place or per forecast round (/api/next/group-scores), for
+ * place wins and rank over time.
+ * @param {string} query from `groupScoresQuery`
+ * @returns {Promise<{ group: string, baseline: string | null, models: Record<string, Record<string, { rel_wis, rel_wis_log, wis, wis_log, n }>> }>}
+ */
+export const loadGroups = (query) => cached(caches.groups, sk(query), `/api/next/group-scores?${query}`);

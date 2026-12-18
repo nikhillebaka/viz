@@ -13,14 +13,14 @@ import { icon, toast, slideText } from "../../ui/controls.js";
 import { seriesColor } from "../../chart/layout.js";
 import { isCharted, slotOf, chart as chartModel, unchart, setBaseline } from "../../features/selection.js";
 import { classifyHubGeo } from "../../geo/picker_geo.js";
-import { scopeOf, setScope, targetHorizons } from "../scope.js";
+import { scopeOf, setScope, targetHorizons, horizonBands, isSeasonLong } from "../scope.js";
 import { horizonUnit } from "../../lib/format.js";
 import { guideLink } from "../shared.js";
 import {
-  metricsRequest, rowsFrom, sortRows, sortSpecFor, SORTS, DEFAULT_SORT, relLevel, relMapColor, relScaleFor, coverageLevel, SMALL, DASH,
-  fmtScore, fmtRel, fmtPct, fmtCount, fmtDelta, datesLabel, horizonsLabel, scoredHorizons, exportRows, delimited, exportName, cliCommand,
+  metricsRequest, groupScoresQuery, groupWins, rowsFrom, sortRows, sortSpecFor, SORTS, DEFAULT_SORT, relMapColor, relScaleFor, coverageLevel, biasLevel, fmtBias, SMALL, DASH,
+  fmtScore, fmtRel, fmtPct, fmtCount, datesLabel, horizonsLabel, scoredHorizons, exportRows, delimited, exportName, cliCommand,
 } from "./model.js";
-import { loadMetrics, loadQuick, hasMetrics } from "./data.js";
+import { loadMetrics, loadQuick, hasMetrics, loadGroups } from "./data.js";
 import { openDates } from "./dates.js";
 import { calibrationFigure, horizonFigure, anatomyFigure, emphasize, s } from "./figures.js";
 
@@ -43,10 +43,11 @@ const COLUMNS = {
   brier: { label: "Brier", tip: "Multi-class Brier score · lower is better" },
   hitMode: { label: "Mode hit", tip: "Share of forecasts where most likely category matched observed" },
   n: { label: "N", tip: "Forecasts scored" },
-  delta: { label: "vs base", tip: "Score change vs the baseline, on shared forecasts" },
-  wins: { label: "Wins", tip: "Rounds with the lowest WIS · among the selected models and baseline" },
+  wins: { label: "Wk wins", tip: "Week wins · rounds with the lowest WIS" },
+  winsLoc: { label: "Place wins", tip: "Place wins · places with the lowest Rel. WIS" },
   per100k: { label: "/100k", tip: "WIS per 100k population" },
   sharp: { label: "Width", tip: "Mean 95% interval width" },
+  bias: { label: "Bias", tip: "Bias · (over − under) ÷ (over + under) · + too high, − too low" },
   cov80: { label: "80%", tip: "80% interval coverage · target 80" },
   h0: { label: "0 wk", tip: "Relative score at horizon 0 · vs baseline, ratio of means" },
   h1: { label: "1 wk", tip: "Relative score at horizon 1 · vs baseline, ratio of means" },
@@ -56,8 +57,8 @@ const COLUMNS = {
 };
 const BASE_COLS = ["rel", "wis", "mae", "cov50", "cov95", "n"];
 const PMF_BASE_COLS = ["rel", "rps", "logScore", "brier", "hitMode", "n"];
-const QUANT_BASE_OPTIONAL = ["delta", "wins", "per100k", "sharp", "cov80"];
-const PMF_BASE_OPTIONAL = ["delta"];
+const QUANT_BASE_OPTIONAL = ["wins", "winsLoc", "per100k", "sharp", "bias", "cov80"];
+const PMF_BASE_OPTIONAL = [];
 const DEFAULT_UI = Object.freeze({ sort: DEFAULT_SORT, rev: false, cols: [], open: [] });
 const uiOf = (st) => ({ ...DEFAULT_UI, ...(st.scores || {}) });
 
@@ -108,7 +109,78 @@ export function mount(el, ctx) {
     h("div", { class: "sc-frags" }, fMetric, wisGuide, pmfGuide, sep(), fPlace, sep(), fDates, sep(), fHz, sep(), fBase), fExport);
   const progress = h("div", { class: "sc-progress", "aria-hidden": "true" });
   const notice = h("div", { class: "sc-notice", hidden: true });
-  const board = h("div", { class: "sc-board", role: "table", "aria-label": "Leaderboard" });
+  // the rows and the column titles (a footer stuck to the screen's bottom) slide sideways together when the
+  // columns don't fit: one offset moves both, from a sideways swipe, shift + wheel or a touch drag. Not a
+  // native scroller: it would unstick the footer, and a second one following it lags a frame behind. Each
+  // frame moves two tracks (rows, titles) and counter-moves the pinned names (compositor work only), always
+  // by whole device pixels so the layers never round apart and wobble. A trackpad is followed 1:1, a
+  // mouse wheel's big steps glide
+  const trackRows = h("div", { class: "sc-track" });
+  const trackHead = h("div", { class: "sc-track" });
+  const boardRows = h("div", { class: "sc-board-x", role: "rowgroup" }, trackRows);
+  const boardHead = h("div", { class: "sc-board-head", role: "rowgroup" }, trackHead);
+  const board = h("div", { class: "sc-board", role: "table", "aria-label": "Leaderboard" }, boardRows, boardHead);
+  let slideX = 0, slideGoal = 0, slideFrame = 0, pins = [];
+  const slideMax = () => Math.max(0, (trackRows.querySelector(".sc-row")?.offsetWidth ?? 0) - boardRows.clientWidth);
+  const snap = (x) => { const r = devicePixelRatio || 1; return Math.round(x * r) / r; };
+  const paint = () => {
+    const back = `translate3d(${-slideX}px,0,0)`, fwd = `translate3d(${slideX}px,0,0)`;
+    trackRows.style.transform = back; trackHead.style.transform = back;
+    for (const p of pins) p.style.transform = fwd;
+  };
+  const edges = (max) => {
+    board.classList.toggle("is-slide", max > 0);
+    board.classList.toggle("is-more-l", slideGoal > 0.5);
+    board.classList.toggle("is-more-r", slideGoal < max - 0.5);
+  };
+  let glide = false;
+  // slideGoal is exact (small trackpad deltas add up); slideX, what is drawn, is in whole device pixels
+  const step = () => {
+    const goal = snap(slideGoal), d = goal - slideX;
+    slideX = !glide || Math.abs(d) < 1 ? goal : snap(slideX + d * 0.35);
+    paint();
+    slideFrame = slideX === goal ? 0 : requestAnimationFrame(step);
+  };
+  /* to x on the next frame: gliding there (a mouse wheel's step), or straight (a trackpad, a finger); now:
+   * at once (a resize, a re-render) */
+  const slideTo = (x, { now = false, ease = false } = {}) => {
+    const max = slideMax();
+    slideGoal = Math.max(0, Math.min(max, x));
+    glide = ease;
+    edges(max);
+    if (now) { cancelAnimationFrame(slideFrame); slideFrame = 0; slideX = snap(slideGoal); paint(); }
+    else if (!slideFrame) slideFrame = requestAnimationFrame(step);
+  };
+  board.addEventListener("wheel", (e) => {
+    const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+    if (!dx) return;
+    const before = slideGoal;
+    // a mouse wheel moves in lines or big whole steps; a trackpad in small pixel deltas
+    const wheel = e.deltaMode === 1 || (Math.abs(dx) >= 50 && Number.isInteger(dx));
+    // a trackpad draws at once, in this event, not on the next frame
+    slideTo(slideGoal + dx * (e.deltaMode === 1 ? 16 : 1), { ease: wheel, now: !wheel });
+    if (slideGoal !== before || (slideGoal > 0 && slideGoal < slideMax())) e.preventDefault();
+  }, { passive: false });
+  {
+    let touch = null;
+    board.addEventListener("pointerdown", (e) => { if (e.pointerType === "touch") touch = { x: e.clientX, y: e.clientY, from: slideGoal, on: false }; });
+    board.addEventListener("pointermove", (e) => {
+      if (!touch || e.pointerType !== "touch") return;
+      const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+      if (!touch.on && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) touch.on = true;
+      if (touch.on) slideTo(touch.from - dx);
+    });
+    const end = () => { touch = null; };
+    board.addEventListener("pointerup", end); board.addEventListener("pointercancel", end);
+  }
+  // a row taking keyboard focus slides into view
+  board.addEventListener("focusin", (e) => {
+    const cell = e.target.closest?.("[role=cell], [role=columnheader]");
+    if (!cell || slideMax() <= 0) return;
+    const box = boardRows.getBoundingClientRect(), r = cell.getBoundingClientRect();
+    if (r.right > box.right) slideTo(slideGoal + r.right - box.right + 8, { ease: true });
+    else if (r.left < box.left) slideTo(slideGoal - (box.left - r.left) - 8, { ease: true });
+  });
   const figSvgs = { cal: s("svg", { class: "sc-fig-svg" }), hz: s("svg", { class: "sc-fig-svg" }), anat: s("svg", { class: "sc-fig-svg sc-fig-anat" }) };
   const shareBtn = h("button", { type: "button", class: "sc-fig-toggle", onclick: () => { share = !share; drawFigures(); } });
   const plusBtn = h("button", { type: "button", class: "sc-plus", "aria-label": "Columns", html: icon.more, onclick: (e) => columnsMenu(e.currentTarget) });
@@ -117,7 +189,7 @@ export function mount(el, ctx) {
     h("figure", { class: "sc-fig" }, h("figcaption", { class: "sc-fig-title" }, "Calibration", h("span", { class: "sc-fig-sub" }, "coverage − nominal, pts")), figSvgs.cal),
     h("figure", { class: "sc-fig" }, h("figcaption", { class: "sc-fig-title" }, "Horizon", h("span", { class: "sc-fig-sub" }, "Rel. WIS by weeks ahead")), figSvgs.hz),
     h("figure", { class: "sc-fig" },
-      h("figcaption", { class: "sc-fig-title" }, "Anatomy", h("span", { class: "sc-sep" }, "·"), shareBtn),
+      h("figcaption", { class: "sc-fig-title" }, "Anatomy", h("span", { class: "sc-sep" }, "·"), shareBtn, h("span", { class: "sc-fig-sub sc-fig-anat-sub" })),
       h("div", { class: "sc-fig-scroll" }, figSvgs.anat),
       h("div", { class: "sc-key sc-fig-key" },
         ...[["sc-c1", "spread"], ["sc-c2", "over"], ["sc-c3", "under"]].map(([c, l]) => h("span", null, h("i", { class: c }), l)))));
@@ -131,6 +203,8 @@ export function mount(el, ctx) {
   let quick = null, quickQ = null, quickWant = null, cur = null, shown = null;
   let rows = [], order = { ranked: [], unranked: [], ranks: new Map() };
   let hover = null, share = false, previewed = null, dead = false;
+  // place wins (the winsLoc column): per-place pairwise scores among the selected models and the baseline
+  let placeQ = null, placeResp = null, placeWant = null;
 
   const dataHorizons = (st = store.get()) => {
     const hasSubset = Array.isArray(st.scope?.horizons) && st.scope.horizons.length > 0;
@@ -262,11 +336,34 @@ export function mount(el, ctx) {
     const wins = !cur?.quick ? shown : quickQ === cur.quick ? quick : null;
     rows = shown ? rowsFrom(shown, { ids, baseline: sc.baseline, full: stand ? null : respFull, wins, pending: stand, scale: sc.scale, label, team }) : [];
     for (const r of rows) r.dot = dotOf(st, r.id);
+    if (wantsPlaceWins(ui)) attachPlaceWins(st, sc);
     order = sortRows(rows, ui.sort, ui.rev);
     renderScope(st, sc);
     renderNotice(sc);
     renderBoard(st, sc, ui);
     drawFigures();
+  }
+
+  const wantsPlaceWins = (ui) => ui.cols.includes("winsLoc") || ui.sort === "winsLoc";
+  /* fill rows' winsLoc / competedLoc from the per-place scores, asking for them when the scope changed */
+  function attachPlaceWins(st, sc) {
+    const ids = [...new Set([...st.sel.selected, sc.baseline].filter(Boolean))];
+    const q = groupScoresQuery("location", sc, { target: st.target, models: ids, allSeasons, availableHorizons: availH(st) });
+    if (q !== placeQ && q !== placeWant) {
+      placeWant = q;
+      loadGroups(q).then((j) => {
+        if (dead || placeWant !== q) return;
+        placeResp = j; placeQ = q; placeWant = null;
+        render();
+      }, () => { if (placeWant === q) placeWant = null; });
+    }
+    if (placeQ !== q || !placeResp) return;
+    const w = groupWins(placeResp, ids, sc.scale === "log");
+    for (const r of rows) {
+      const o = w.get(r.id);
+      if (!o || !r.active) continue;
+      r.winsLoc = o.won; r.competedLoc = o.competed || null; r.wonLoc = o.groups;
+    }
   }
 
   const isCatMode = (st, s = shown) => !!s?.is_categorical || !!manifest.targetById.get(st?.target)?.is_categorical;
@@ -277,7 +374,9 @@ export function mount(el, ctx) {
       ? (shown?.ordinal === false ? PMF_BASE_COLS.filter((c) => c !== "rps") : PMF_BASE_COLS)
       : BASE_COLS;
     const baseOpts = (cat ? PMF_BASE_OPTIONAL : QUANT_BASE_OPTIONAL).filter((c) => ui.cols.includes(c));
-    return [...base, ...baseOpts, ...(hasHorizonBlock(ui.cols) ? hs.map((k) => `h${k}`) : [])];
+    // 80% coverage sits between 50% and 95%
+    const withCov = baseOpts.includes("cov80") ? base.flatMap((c) => (c === "cov50" ? [c, "cov80"] : [c])) : base;
+    return [...withCov, ...baseOpts.filter((c) => c !== "cov80"), ...(hasHorizonBlock(ui.cols) ? hs.map((k) => `h${k}`) : [])];
   };
 
   function renderScope(st, sc) {
@@ -302,7 +401,7 @@ export function mount(el, ctx) {
     fPlace.className = ["sc-frag", def(sc.place !== "all")].filter(Boolean).join(" ");
     fDates.textContent = datesLabel(sc, seasonLabel, allSeasons.length);
     const noneScored = shown && rows.length && rows.every((r) => !r.active);
-    fDates.className = ["sc-frag", def(!sc.following || sc.weeks || sc.phase), noneScored && "is-warn"].filter(Boolean).join(" ");
+    fDates.className = ["sc-frag", def(!sc.following || sc.weeks || sc.phase || sc.round), noneScored && "is-warn"].filter(Boolean).join(" ");
     fHz.textContent = horizonsLabel(sc.horizons, availH(), hUnit(st));
     fHz.className = ["sc-frag", def(!!sc.horizons)].filter(Boolean).join(" ");
     const defBase = defaultBase(st, sc);
@@ -340,14 +439,21 @@ export function mount(el, ctx) {
     }
   }
 
+  const colWidth = (c) => (c === "rel" ? "var(--sc-rel)" : c === "n" || c === "wins" || c === "winsLoc" ? "var(--sc-num-wide)" : "var(--sc-num)");
   function gridTemplate(cols) {
-    const w = (c) => (c === "rel" ? "var(--sc-rel)" : c === "n" ? "var(--sc-num-wide)" : "var(--sc-num)");
-    return ["var(--sc-rank)", "minmax(var(--sc-name-min), var(--sc-name-max))", ...cols.map(w), "var(--sc-plus)"].join(" ");
+    return ["var(--sc-rank)", "minmax(var(--sc-name-min), var(--sc-name-max))", ...cols.map(colWidth), "var(--sc-plus)"].join(" ");
+  }
+  /* the narrowest a row can be (the name at its narrowest, gaps and the row's padding): past this the rows
+   * slide sideways */
+  function gridMin(cols) {
+    return `calc(${["var(--sc-rank)", "var(--sc-name-min)", ...cols.map(colWidth), "var(--sc-plus)"].join(" + ")} + ${cols.length + 2} * var(--sc-gap) + 2 * var(--space-4))`;
   }
 
   function renderBoard(st, sc, ui) {
     const cols = activeColsFor(st, ui);
     board.style.setProperty("--sc-grid", gridTemplate(cols));
+    board.style.setProperty("--sc-min", gridMin(cols));
+    plusBtn.style.visibility = isCatMode(st) && !PMF_BASE_OPTIONAL.length && !colHorizons(st).length ? "hidden" : "";
     const keepFocus = document.activeElement?.closest?.(".sc-row")?.dataset.id;
     const relScale = relScaleFor(order.ranked.map((r) => r.rel));
     const kids = [];
@@ -361,8 +467,10 @@ export function mount(el, ctx) {
         for (const r of order.unranked) kids.push(...rowEls(r, cols, st, sc, ui, relScale));
       }
     }
-    kids.push(headerRow(cols, ui, sc, relScale));
-    board.replaceChildren(...kids);
+    trackRows.replaceChildren(...kids);
+    trackHead.replaceChildren(headerRow(cols, ui, sc, relScale));
+    pins = [...board.querySelectorAll(".sc-pin")];
+    slideTo(slideGoal, { now: true });
     if (keepFocus) board.querySelector(`.sc-row[data-id="${CSS.escape(keepFocus)}"]`)?.focus({ preventScroll: true });
   }
 
@@ -371,7 +479,7 @@ export function mount(el, ctx) {
       const { openModelPicker } = await import("../../features/ModelPicker.js");
       openModelPicker(e.currentTarget, ctx);
     } }, "Add models");
-    return h("div", { class: "sc-row is-add" }, h("span"), h("span", { class: "sc-name" }, b));
+    return h("div", { class: "sc-row is-add" }, h("span", { class: "sc-pin" }), h("span", { class: "sc-name sc-pin" }, b));
   }
 
   function rowEls(r, cols, st, sc, ui, relScale) {
@@ -381,7 +489,7 @@ export function mount(el, ctx) {
       class: ["sc-row c-slide-host", r.baseline && "is-base", !r.active && "is-off", small && "is-small", st.focus === r.id && "is-focus", hover === r.id && "is-hover"],
       role: "row", tabindex: "0", "data-id": r.id,
     });
-    row.append(h("span", { class: "sc-rank mono", role: "cell" }, rank != null ? String(rank) : ""));
+    row.append(h("span", { class: "sc-rank sc-pin mono", role: "cell" }, rank != null ? String(rank) : ""));
     // the name: the chart's color dot (charted only; a faint ring on hover charts it), name, team
     const dot = h("button", {
       type: "button", class: ["sc-dot", r.dot && "is-on"], style: { "--dot": r.dot }, tabindex: "-1",
@@ -399,9 +507,10 @@ export function mount(el, ctx) {
       const [a, t] = r.rounds;
       if (t && a < 0.9 * t) glyphs.append(glyph("sc-g-part", `${a} of ${t} rounds`, { "--p": `${Math.round((a / t) * 100)}%` }));
       if (!r.q23) glyphs.append(glyph("sc-g-q", `${r.q ?? 7} quantiles`, null, `${r.q ?? 7}Q`));
+      if (isSeasonLong(manifest, r.id, st.target)) glyphs.append(glyph("sc-g-long", "Long-term", null, "L"));
       if (warnsFor(r.id).length) glyphs.append(glyph("sc-g-warn", warnsFor(r.id).join(" · "), null, "!"));
     }
-    row.append(h("span", { class: "sc-name", role: "cell" }, dot, name, glyphs));
+    row.append(h("span", { class: "sc-name sc-pin", role: "cell" }, dot, name, glyphs));
     for (const c of cols) row.append(cell(c, r, sc, relScale));
     row.append(h("span", { role: "cell" }));
     tooltip(name, r.id === r.label ? r.id : `${r.id}`);
@@ -410,6 +519,18 @@ export function mount(el, ctx) {
     row.addEventListener("click", () => focusModel(r.id));
     row.addEventListener("keydown", (e) => rowKey(e, r));
     return [row];
+  }
+
+  /* "Austin, TX · Boston, MA +12": as many place names as fit one tooltip line */
+  function placeList(ids) {
+    const names = ids.map((id) => manifest.locationById.get(id)?.name || id).sort((a, b) => a.localeCompare(b));
+    const out = [];
+    let len = 0;
+    for (const n of names) {
+      if (out.length && len + n.length > 40) break;
+      out.push(n); len += n.length + 3;
+    }
+    return names.length > out.length ? `${out.join(" · ")} +${names.length - out.length}` : out.join(" · ");
   }
 
   function glyph(cls, tip, style, text = "") {
@@ -446,13 +567,18 @@ export function mount(el, ctx) {
         return h("span", { class: "sc-num sc-cov-cell mono", role: "cell" }, fmtPct(val), h("i", { class: "sc-mark", style: { "--c": lvl ? `var(--score-${lvl})` : null } }));
       }
       case "n": return v(fmtCount(r.n), r.n < SMALL ? "is-small-n" : "");
-      case "delta": {
-        const lvl = r.delta == null ? null : relLevel(1 + r.delta / 100);
-        return h("span", { class: "sc-num sc-cov-cell mono", role: "cell" }, fmtDelta(r.delta), h("i", { class: "sc-mark", style: { "--c": lvl ? `var(--score-${lvl})` : null } }));
-      }
       case "wins": return v(r.wins == null ? DASH : `${r.wins}/${r.competed ?? DASH}`);
+      case "winsLoc": {
+        const el = v(r.winsLoc == null ? DASH : `${r.winsLoc}/${r.competedLoc ?? DASH}`);
+        if (r.wonLoc?.length) tooltip(el, placeList(r.wonLoc));
+        return el;
+      }
       case "per100k": return v(fmtScore(r.per100k));
       case "sharp": return v(fmtScore(r.sharp));
+      case "bias": {
+        const lvl = biasLevel(r.bias);
+        return h("span", { class: "sc-num sc-cov-cell mono", role: "cell" }, fmtBias(r.bias), h("i", { class: "sc-mark", style: { "--c": lvl ? `var(--score-${lvl})` : null } }));
+      }
       case "rps": return v(r.rps == null ? DASH : r.rps.toFixed(3));
       case "logScore": return v(r.logScore == null ? DASH : r.logScore.toFixed(2));
       case "brier": return v(r.brier == null ? DASH : r.brier.toFixed(3));
@@ -497,7 +623,7 @@ export function mount(el, ctx) {
       h("span", { class: "sc-axis-ticks mono", "aria-hidden": "true" },
         ...relScale.ticks.map((t) => h("i", { class: t.role === "sub" ? "is-sub" : null, style: { "--x": t.pos } }, t.label))));
     return h("div", { class: "sc-row sc-headrow", role: "row" },
-      h("span"), head("name", "Model", "is-left"),
+      h("span", { class: "sc-pin" }), head("name", "Model", "is-left sc-pin"),
       ...cols.map((c) => (c === "rel" ? relHead : head(c, colLabel(c)))), plusBtn);
   }
 
@@ -530,7 +656,7 @@ export function mount(el, ctx) {
     if (!emphasisOnly) {
       const sc = scope();
       const placeTxt = sc.place === "current" ? `${fPlace.textContent} (chart place)` : fPlace.textContent;
-      const datesTxt = (!sc.weeks && !sc.phase && sc.seasons.length === 1)
+      const datesTxt = (!sc.weeks && !sc.phase && !sc.round && sc.seasons.length === 1)
         ? `${fDates.textContent} (full season)`
         : fDates.textContent;
       const hzTxt = sc.horizons ? `${fHz.textContent} (Horizon shows all lead times)` : fHz.textContent;
@@ -546,7 +672,10 @@ export function mount(el, ctx) {
     const o = { emph, hover, onHover: (id) => setHover(id), onPick: (id) => openSheet(id) };
     const one = (svg, draw) => { if (!emphasisOnly || !emphasize(svg, emph, hover)) draw(); };
     const hzSub = figs.querySelector(".sc-fig:nth-child(2) .sc-fig-sub");
-    if (hzSub) hzSub.textContent = `${cat ? "Rel. score" : "Rel. WIS"} by ${horizonUnit(manifest.targetById.get(st.target), true)} ahead`;
+    const anatSub = figs.querySelector(".sc-fig-anat-sub");
+    const logOn = !cat && scope().scale === "log";
+    if (hzSub) hzSub.textContent = `${cat ? "Rel. score" : logOn ? "Rel. log WIS" : "Rel. WIS"} by ${horizonUnit(manifest.targetById.get(st.target), true)} ahead`;
+    if (anatSub) anatSub.textContent = logOn ? "log scale" : "";
     if (!cat) one(figSvgs.cal, () => calibrationFigure(figSvgs.cal, list, o));
     one(figSvgs.hz, () => horizonFigure(figSvgs.hz, list, { ...o, hUnit: hUnit(st) }));
     if (!cat) {
@@ -591,24 +720,43 @@ export function mount(el, ctx) {
   }
   function horizonsPopover(a) {
     const avail = availH();
+    const bands = horizonBands(manifest, store.get().target, avail);
     openPopover(a, {
-      title: "Horizons", width: 280,
+      title: "Horizons", width: avail.length > 12 ? 340 : 280,
       content(body, layer) {
-        const wrap = h("div", { class: "sc-chips" });
+        const presets = h("div", { class: "sc-chips", role: "group", "aria-label": "Horizon bands" });
+        const wrap = h("div", { class: "sc-chips", role: "group", "aria-label": "Horizons" });
+        const same = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+        const set = (hs) => setScope(store, { horizons: !hs || hs.length === avail.length ? null : hs });
         const draw = () => {
           const on = scope().horizons || avail;
           const u = hUnit();
+          if (bands) {
+            presets.replaceChildren(...[
+              ["All", avail],
+              ["Short-term", bands.short],
+              ["Long-term", bands.long],
+            ].map(([text, hs]) => {
+              const b = h("button", {
+                type: "button", class: "c-chip", "aria-pressed": String(same(on, hs)),
+                onclick: () => { set(hs); draw(); },
+              }, text);
+              if (hs !== avail) tooltip(b, horizonsLabel(hs, hs, u));
+              return b;
+            }));
+          }
           wrap.replaceChildren(...avail.map((k) => h("button", {
             type: "button", class: "c-chip", "aria-pressed": String(on.includes(k)),
             onclick: () => {
               const next = on.includes(k) ? on.filter((x) => x !== k) : [...on, k].sort((x, y) => x - y);
               if (!next.length) return; // one always stays on
-              setScope(store, { horizons: next.length === avail.length ? null : next });
+              set(next);
               draw();
             },
           }, `${k} ${u}`)));
           layer.place();
         };
+        if (bands) body.append(presets);
         body.append(wrap);
         draw();
       },
@@ -700,12 +848,16 @@ export function mount(el, ctx) {
   /* ---------------- wiring ---------------- */
   offs.push(store.on((st, prev, changed) => {
     if (!["scope", "sel", "date", "location", "target"].some((k) => changed.has(k))) return;
-    if (changed.size === 1 && changed.has("date") && manifest.seasonOf(st.date) === manifest.seasonOf(prev.date)) return;
+    if (changed.size === 1 && changed.has("date") && manifest.seasonOf(st.date) === manifest.seasonOf(prev.date) && st.scope?.round !== "chart") return;
     request();
   }));
   offs.push(store.select(["scores", "focus"], render));
-  const ro = new ResizeObserver(() => drawFigures());
+  const ro = new ResizeObserver((es) => {
+    if (es.some((e) => e.target === board)) slideTo(slideGoal, { now: true });
+    if (es.some((e) => e.target === figs)) drawFigures();
+  });
   ro.observe(figs);
+  ro.observe(board);
   offs.push(() => ro.disconnect());
   request();
 
@@ -728,7 +880,7 @@ export function mount(el, ctx) {
       const label = (x) => manifest.label(x, [...st.sel.selected, sc.baseline, id]);
       const team = (x) => { const m = manifest.modelById.get(x); return m && m.team && m.team !== label(x) ? m.team : ""; };
       const placeTxt = sc.place === "current" ? `${fPlace.textContent} (chart place)` : fPlace.textContent;
-      const datesTxt = (!sc.weeks && !sc.phase && sc.seasons.length === 1)
+      const datesTxt = (!sc.weeks && !sc.phase && !sc.round && sc.seasons.length === 1)
         ? `${fDates.textContent} (full season)`
         : fDates.textContent;
       const scopeText = `Scores scope · ${[

@@ -17,6 +17,7 @@ from viz.core.metrics import (
     largest_common_subset,
     STANDARD_23_QUANTILES,
     STANDARD_7_QUANTILES,
+    attach_log_decomposition,
 )
 
 
@@ -511,6 +512,29 @@ class TestMetrics(unittest.TestCase):
 
         rel_log = compute_pairwise_relative_wis({"A": df_a, "B": df_b}, baseline_model="B", metric_col="wis_log")
         self.assertAlmostEqual(rel_log["A"]["relative_wis"], 2.0, places=3)
+
+    def test_log_decomposition_sums_to_log_wis(self):
+        """The log-scale spread / over / under components add up to wis_log for each task, as the natural
+        ones add up to wis; overprediction only above the truth, underprediction only below."""
+        rng = np.random.default_rng(3)
+        rows, oracle = [], []
+        for i, (center, truth) in enumerate([(100.0, 40.0), (20.0, 90.0), (60.0, 61.0)]):
+            ted = f"2025-01-{18 + i:02d}"
+            vals = np.sort(center * np.exp(rng.normal(0, 0.4, len(STANDARD_23_QUANTILES))))
+            for q, v in zip(STANDARD_23_QUANTILES, vals):
+                rows.append({"reference_date": "2025-01-11", "target_end_date": ted, "location": "US",
+                             "target": "wk inc flu hosp", "horizon": 1, "output_type": "quantile",
+                             "output_type_id": q, "value": float(v)})
+            oracle.append({"target": "wk inc flu hosp", "target_end_date": ted, "location": "US",
+                           "horizon": 1, "oracle_value": truth})
+        res = score_forecasts(pl.DataFrame(rows), pl.DataFrame(oracle), target="wk inc flu hosp", return_task_df=True)
+        tdf = attach_log_decomposition(res["task_df"]).sort("target_end_date")
+        parts = tdf["decomp_sharpness_log"] + tdf["decomp_overpred_log"] + tdf["decomp_underpred_log"]
+        np.testing.assert_allclose(parts.to_numpy(), tdf["wis_log"].to_numpy(), rtol=1e-9)
+        self.assertGreater(tdf["decomp_overpred_log"][0], 0.0)   # forecast far above the truth
+        self.assertEqual(tdf["decomp_underpred_log"][0], 0.0)
+        self.assertGreater(tdf["decomp_underpred_log"][1], 0.0)  # forecast far below the truth
+        self.assertEqual(tdf["decomp_overpred_log"][1], 0.0)
 
 
 if __name__ == "__main__":

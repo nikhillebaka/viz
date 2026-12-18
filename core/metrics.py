@@ -404,7 +404,47 @@ _SUMMARY_MEAN_COLS = (
     ("decomp_sharpness", "sharpness_component"),
     ("decomp_overpred", "overprediction_penalty"),
     ("decomp_underpred", "underprediction_penalty"),
+    ("decomp_sharpness_log", "sharpness_component_log"),
+    ("decomp_overpred_log", "overprediction_penalty_log"),
+    ("decomp_underpred_log", "underprediction_penalty_log"),
 )
+
+
+def attach_log_decomposition(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Add `decomp_{sharpness,overpred,underpred}_log`: the WIS decomposition on the log scale (log(x + 1),
+    as `wis_log`), from the task's quantile columns and `oracle_value`. They sum to `wis_log` exactly as
+    the natural ones sum to `wis`. Left out (nothing added) for targets without a log score (`wis_log`
+    all null) or tables without quantile columns; already-present columns are kept.
+    """
+    if df.is_empty() or "decomp_sharpness_log" in df.columns or "oracle_value" not in df.columns:
+        return df
+    if "wis_log" not in df.columns or df.get_column("wis_log").null_count() == df.height:
+        return df
+    qcols: Dict[float, str] = {}
+    for c in df.columns:
+        try:
+            q = float(c)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 < q < 1.0:
+            qcols[round(q, 4)] = c
+    med = qcols.get(0.5)
+    pairs = [(q, qcols[q], qcols[round(1.0 - q, 4)]) for q in sorted(qcols) if q < 0.5 and round(1.0 - q, 4) in qcols]
+    if med is None or not pairs:
+        return df
+    lg = lambda col: (pl.col(col).cast(pl.Float64).clip(lower_bound=0.0) + 1.0).log()  # noqa: E731
+    y, m = lg("oracle_value"), lg(med)
+    norm = 1.0 / (len(pairs) + 0.5)
+    # each central interval (alpha = 2q) adds (alpha / 2) x its width, and its misses beyond each end
+    sharp = [q * (lg(hi) - lg(lo)).clip(lower_bound=0.0) for q, lo, hi in pairs]
+    over = [0.5 * (m - y).clip(lower_bound=0.0)] + [(lg(lo) - y).clip(lower_bound=0.0) for _, lo, _ in pairs]
+    under = [0.5 * (y - m).clip(lower_bound=0.0)] + [(y - lg(hi)).clip(lower_bound=0.0) for _, _, hi in pairs]
+    return df.with_columns(
+        (pl.sum_horizontal(sharp) * norm).alias("decomp_sharpness_log"),
+        (pl.sum_horizontal(over) * norm).alias("decomp_overpred_log"),
+        (pl.sum_horizontal(under) * norm).alias("decomp_underpred_log"),
+    )
 
 
 def _finite_float(v: Any) -> Optional[float]:
@@ -446,6 +486,9 @@ def _summary_from_row(res_row: Dict[str, Any], calib_specs: Sequence[Tuple[float
         "sharpness_component": _finite_float(res_row.get("decomp_sharpness")),
         "overprediction_penalty": _finite_float(res_row.get("decomp_overpred")),
         "underprediction_penalty": _finite_float(res_row.get("decomp_underpred")),
+        "sharpness_component_log": _finite_float(res_row.get("decomp_sharpness_log")),
+        "overprediction_penalty_log": _finite_float(res_row.get("decomp_overpred_log")),
+        "underprediction_penalty_log": _finite_float(res_row.get("decomp_underpred_log")),
         "calibration": calib_dict,
         "count": int(res_row["count"]),
     }
@@ -469,7 +512,7 @@ def summarize_scored_tasks(
     if eval_df.is_empty():
         return {}
 
-    df = attach_wis_per_100k(eval_df, population_map)
+    df = attach_log_decomposition(attach_wis_per_100k(eval_df, population_map))
 
     agg_set = {str(x) for x in aggregate_locations} if aggregate_locations is not None else {"US"}
     agg_list = sorted(agg_set)
@@ -511,6 +554,9 @@ def summarize_scored_tasks(
                 "sharpness_component": None,
                 "overprediction_penalty": None,
                 "underprediction_penalty": None,
+                "sharpness_component_log": None,
+                "overprediction_penalty_log": None,
+                "underprediction_penalty_log": None,
                 "calibration": {},
                 "count": 0,
             }
@@ -1497,12 +1543,31 @@ def compute_pairwise_relative_wis_indexed(
     task_cols: Sequence[str],
 ) -> Tuple[Dict[int, float], Dict[int, float]]:
     """Vectorized pairwise tournament relative WIS for a single partitioned location DataFrame."""
-    if base_idx is None or base_idx < 0 or base_idx >= n_models or metric_col not in df.columns:
+    if base_idx is None or base_idx < 0 or base_idx >= n_models:
         return {}, {}
+    sums = pairwise_sums_indexed(df, n_models, metric_col, task_cols)
+    if sums is None:
+        return {}, {}
+    return relative_wis_from_sums(*sums, base_idx)
 
+
+def pairwise_sums_indexed(
+    df: pl.DataFrame,
+    n_models: int,
+    metric_col: str,
+    task_cols: Sequence[str],
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """
+    The pairwise tournament's sufficient statistics: C[i, j], the tasks models i and j share, and
+    S[i, j], model i's summed score over them. They add across disjoint task sets (rounds), so a
+    tournament over several rounds is `relative_wis_from_sums` of the rounds' summed C and S. None when
+    nothing is scorable.
+    """
+    if metric_col not in df.columns:
+        return None
     f = df.filter(pl.col(metric_col).is_not_null() & pl.col(metric_col).is_finite())
     if f.is_empty():
-        return {}, {}
+        return None
 
     t_cols = list(task_cols)
     f = f.unique(subset=["_m", *t_cols], keep="last")
@@ -1515,9 +1580,18 @@ def compute_pairwise_relative_wis_indexed(
     P = np.zeros((n_tasks, n_models), dtype=np.float64)
     V[tids, mids] = w
     P[tids, mids] = 1.0
-    C = P.T @ P
-    S = V.T @ P
+    return P.T @ P, V.T @ P
 
+
+def relative_wis_from_sums(
+    C: np.ndarray,
+    S: np.ndarray,
+    base_idx: Optional[int],
+) -> Tuple[Dict[int, float], Dict[int, float]]:
+    """Relative WIS (and direct % vs the baseline) per model index from `pairwise_sums_indexed` output."""
+    n_models = C.shape[0]
+    if base_idx is None or base_idx < 0 or base_idx >= n_models:
+        return {}, {}
     has_tasks = np.diag(C) > 0
     if not has_tasks[base_idx]:
         return {}, {}

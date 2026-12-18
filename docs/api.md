@@ -17,8 +17,9 @@ All endpoints are served by `server.py`. Unless noted otherwise, hub-scoped rout
 | `/api/next/metrics` | `GET` | `models`, `target`, `location`, `date`, `season`, `horizons`, `weeks`, `phase`, `baseline`, `fair`, dim filters | Leaderboard rankings (`is_categorical` flag switches automatically between WIS and PMF metrics RPS/Log/Brier/Mode hit) |
 | `/api/next/sample-scores` | `GET` | `models`, `target`, `location`, `date`, `season`, `horizons`, `weeks`, `phase`, `baseline`, dim filters | Sample trajectory leaderboard returning empirical CRPS, Rel. CRPS, multivariate Energy Score, and Rel. Energy Score |
 | `/api/next/model-locations` | `GET` | `model`, `target`, `models`, `season`, `horizons`, `weeks`, `phase`, `baseline`, `fair`, dim filters | Per-location pairwise relative WIS & coverage matching the leaderboard scope |
+| `/api/next/group-scores` | `GET` | `group` (`location` \| `reference_date`), plus `/api/next/metrics`' scope | Each place's or round's own pairwise relative WIS (natural, log) for every model; per round also `cumulative`, the season-to-date tournament after each round (place wins, rank over time) |
 | `/api/next/asof` | `GET` | `target`, `season`, `location` | As-reported point-in-time target vintages |
-| `/api/next/heatmap` | `GET` | Same as `/api/heatmap` | Full-precision heatmap matrix with evaluation window support |
+| `/api/next/heatmap` | `GET` | Same as `/api/heatmap`, plus `horizons`, `dates`, `weeks`, `phase` | Full-precision heatmap matrix with evaluation window support (`weeks` / `phase` on each forecast's target week, as the leaderboard) |
 | `/api/next/spatial` | `GET` | Same as `/api/spatial` | Unrounded spatial layer values for choropleth / EU tile maps |
 | `/api/next/surveillance` | `GET` | Same as `/api/surveillance` | Unrounded NSSP, ILINet, and FluSurv-NET context overlays |
 

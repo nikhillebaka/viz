@@ -2,7 +2,7 @@
  *
  *   target  loc  date  models (comma list, "none" = explicitly empty)  chart (ids by color slot, "" for a
  *   free slot)  all=1  base=0  pi (95 · 80 · 50 · none)  rulers=1  focus  lay (layer ids, comma list)
- *   scores' scope: ss (seasons) wk (a-b) ph (pre|peak|post) hz (horizons) pl (US|current) fair=1 bl (baseline)
+ *   scores' scope: ss (seasons) wk (a-b) ph (pre|peak|post) rd (chart: the chart's round only) hz (horizons) pl (US|current) fair=1 bl (baseline)
  *   rk=sel sc=log; the leaderboard: sort ("-" prefix reverses) cols (optional columns) open (expanded rows)
  *   the view sections (state.views; each section validates its own): hm (heatmap: rows,cols,metric,sort,
  *   scale,horizon,model) mp (map: layer,horizon) pk (peaks: sort,scope,layer)
@@ -19,7 +19,7 @@ import { parseLayers } from "./chart/layers.js";
 
 /** The parameters this module owns, in the order they are written. */
 export const KEYS = Object.freeze(["z", "hub", "target", "loc", "date", "models", "chart", "all", "base", "pi", "rulers", "focus", "lay", "traj",
-  "ss", "wk", "ph", "hz", "pl", "fair", "bl", "rk", "sc", "sort", "cols", "open", "hm", "mp", "pk"]);
+  "ss", "wk", "ph", "rd", "hz", "pl", "fair", "bl", "rk", "sc", "sort", "cols", "open", "hm", "mp", "pk"]);
 
 export const COMPRESS_MIN_LEN = 200;
 
@@ -324,17 +324,17 @@ const list = (q, k) => (q.get(k) || "").split(",").map((s) => s.trim()).filter(B
 export const isHorizonKey = (k) => /^h-?\d+$/.test(String(k || ""));
 export { hasUsLocation };
 
-const VALID_SCORE_COLS = new Set(["delta", "wins", "per100k", "sharp", "cov80", "horizons"]);
-const QUANT_SORTS = new Set(["rel", "wis", "mae", "cov50", "cov80", "cov95", "delta", "per100k", "sharp", "wins", "n", "name"]);
+const VALID_SCORE_COLS = new Set(["wins", "winsLoc", "per100k", "sharp", "bias", "cov80", "horizons"]);
+const QUANT_SORTS = new Set(["rel", "wis", "mae", "cov50", "cov80", "cov95", "per100k", "sharp", "bias", "wins", "winsLoc", "n", "name"]);
 const CAT_SORTS = new Set(["rel", "rps", "logScore", "brier", "hitMode", "n", "name"]);
 /** @returns {boolean} `c` is a leaderboard optional column (a fixed one or an `h<n>` horizon) */
 export const isValidScoreCol = (c) => VALID_SCORE_COLS.has(c) || isHorizonKey(c);
 
-/* every horizon the target declares (negative ones included), else the scores' default set */
+/* every horizon the target declares (negative ones included) and every one its forecasts have */
 function horizonsOfTarget(manifest, targetId) {
   const hMeta = manifest?.targetById?.get?.(targetId)?.horizons;
   const declared = hMeta ? [...(hMeta.required || []), ...(hMeta.optional || [])].map(Number).filter(Number.isInteger) : [];
-  return new Set(declared.length ? declared : targetHorizons(manifest, targetId));
+  return new Set([...declared, ...targetHorizons(manifest, targetId)]);
 }
 
 /**
@@ -369,6 +369,7 @@ function parseScope(q, manifest, targetId) {
   const wk = /^(\d{1,2})[-:](\d{1,2})$/.exec(q.get("wk") || "");
   if (wk) { const a = Math.max(1, Math.min(53, +wk[1])), b = Math.max(1, Math.min(53, +wk[2])); sc.weeks = [Math.min(a, b), Math.max(a, b)]; }
   if (["pre", "peak", "post"].includes(q.get("ph"))) sc.phase = q.get("ph");
+  if (q.get("rd") === "chart") sc.round = "chart";
   const defH = targetHorizons(manifest, targetId);
   const hz = [...new Set(list(q, "hz").map(Number))].filter((h) => Number.isInteger(h) && h >= -4 && h <= 53).sort((a, b) => a - b);
   if (hz.length && !sameList(hz, defH)) sc.horizons = hz;
@@ -402,6 +403,7 @@ function writeScope(p, sc, manifest, targetId) {
   if (Array.isArray(sc.seasons) && sc.seasons.length) p.push(["ss", sc.seasons.join(",")]);
   if (Array.isArray(sc.weeks) && sc.weeks.length === 2) p.push(["wk", `${sc.weeks[0]}-${sc.weeks[1]}`]);
   if (sc.phase) p.push(["ph", sc.phase]);
+  if (sc.round === "chart") p.push(["rd", "chart"]);
   const defH = targetHorizons(manifest, targetId);
   if (Array.isArray(sc.horizons) && sc.horizons.length && !sameList(sc.horizons, defH)) p.push(["hz", sc.horizons.join(",")]);
   if (sc.place === "current" || (sc.place === "US" && hasUsLocation(manifest))) p.push(["pl", sc.place]);
